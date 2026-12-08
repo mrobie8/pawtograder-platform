@@ -18,6 +18,26 @@ export function cloudWorkspacesEnabled(features: { name: string; enabled: boolea
   return courseFeatureEffectiveEnabled(features, COURSE_FEATURES.CLOUD_WORKSPACES, false);
 }
 
+export type CourseDefaultGitProviderInput = {
+  features: { name: string; enabled: boolean }[] | null | undefined;
+  default_git_provider?: string | null;
+  github_org?: string | null;
+};
+
+/**
+ * Effective default repository host for a new code assignment in a course.
+ * Honored only while cloud-workspaces is enabled; otherwise GitHub.
+ * When cloud-workspaces is enabled and no explicit course default is saved,
+ * a course with no GitHub organization defaults to Forgejo and a course with
+ * one keeps GitHub.
+ */
+export function defaultGitProviderForCourse(course: CourseDefaultGitProviderInput | null | undefined): GitProviderName {
+  if (!course || !cloudWorkspacesEnabled(course.features)) return "github";
+  if (course.default_git_provider === "forgejo") return "forgejo";
+  if (course.default_git_provider === "github") return "github";
+  return course.github_org?.trim() ? "github" : "forgejo";
+}
+
 /**
  * Whether the form shows the Repository host picker. Only code assignments have a repository.
  * With the flag off the picker stays hidden, unless the saved assignment is already on Forgejo:
@@ -99,10 +119,7 @@ export const FORGEJO_UNSUPPORTED_SUBMISSION_MODES: Readonly<Record<string, strin
   pr: "Pull-request submissions are only read from GitHub."
 };
 
-/**
- * Checkbox settings that Forgejo can't use yet. The form shows them off and disabled. The
- * autograder is not here: Forgejo grading (#1239) only grades assignments with has_autograder on.
- */
+/** Checkbox settings that Forgejo can't use yet. The form shows them off and disabled. */
 export const FORGEJO_UNSUPPORTED_SETTINGS = {
   // Branch rules are applied by GitHub repository creation; nothing creates Forgejo repositories here.
   branch_protection: "Branch protection is only applied to GitHub repositories.",
@@ -117,11 +134,10 @@ export const FORGEJO_UNSUPPORTED_SETTINGS = {
 export const FORGEJO_DETACH_REASON = "Removing a Forgejo handout from an assignment isn't supported yet.";
 
 /**
- * The Autograder page validates the grader repository and syncs grade.yml through
- * github-repo-configure-webhook and assignment-sync-autograder-workflow. Both reject Forgejo.
+ * A Forgejo assignment's grader repository stays on GitHub (D6), so the Autograder page sets it up.
  */
 export const FORGEJO_GRADER_SETUP_REASON =
-  "This page sets up the grader through GitHub, which doesn't work for Forgejo assignments yet. Turn the autograder on or off from Edit Assignment.";
+  "The grader repository for a Forgejo assignment stays on GitHub. Enter it below.";
 
 /** The saved row an edit form was loaded with, or undefined on the create form. */
 export type SavedHostValues = {
@@ -129,6 +145,7 @@ export type SavedHostValues = {
   repo_mode?: string | null;
   submission_mode?: string | null;
   template_repo?: string | null;
+  has_autograder?: boolean | null;
 };
 
 /**
@@ -204,12 +221,15 @@ type AssignmentForPrompts = {
  * Whether to show the GitHub link and invitation prompts. On an assignment page, only a Forgejo
  * assignment hides them. On course pages they hide only when every live repository-backed
  * assignment is on Forgejo, the same rule the invitation queries in #1128 use. A course with no
- * such assignments keeps them, as on staging.
+ * such assignments keeps them, as on staging. A course with no GitHub organization never shows them:
+ * they invite students to join that organization, and GitHub repositories can't be created without it.
  */
 export function needsGitHubPrompts(
+  courseGitHubOrg: string | null,
   assignments: readonly AssignmentForPrompts[],
   assignmentGitProvider?: string | null
 ): boolean {
+  if (!courseGitHubOrg) return false;
   if (assignmentGitProvider) return assignmentGitProvider !== "forgejo";
   const repoBacked = assignments.filter(
     (a) => !a.archived_at && a.repo_mode !== "none" && a.repo_mode !== "no_submission"

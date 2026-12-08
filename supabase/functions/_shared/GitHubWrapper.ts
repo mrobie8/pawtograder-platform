@@ -444,7 +444,7 @@ export function isValidRepoFullName(repo: unknown): repo is string {
 export async function getOctoKitAndInstallationID(repoOrOrgName: string, scope?: Sentry.Scope) {
   const org = repoOrOrgName.includes("/") ? repoOrOrgName.split("/")[0] : repoOrOrgName;
   const octokit = await getOctoKit(repoOrOrgName, scope);
-  const installationId = installations.find((i) => i.orgName === org)?.id;
+  const installationId = installations.find((i) => i.orgName.toLowerCase() === org.toLowerCase())?.id;
   return { octokit, installationId };
 }
 export async function getOctoKit(repoOrOrgName: string, scope?: Sentry.Scope) {
@@ -494,7 +494,7 @@ export async function getOctoKit(repoOrOrgName: string, scope?: Sentry.Scope) {
       });
     });
   }
-  const ret = installations.find((i) => i.orgName === org)?.octokit;
+  const ret = installations.find((i) => i.orgName.toLowerCase() === org.toLowerCase())?.octokit;
   if (ret) {
     return ret;
   }
@@ -1435,11 +1435,6 @@ export async function validateOIDCTokenOrAllowE2E(
 }
 
 /**
- * Binds a verified job token to the repository it names. `repositories.repository` holds bare
- * `owner/name`, which can exist on both hosts, so the token's provider must match the row's
- * `git_provider`. Repositories without a row (grader, handout, E2E) are on GitHub.
- */
-/**
  * The Pawtograder user behind a job's `actor`: a GitHub username, or for Forgejo a login that only the
  * accounts Pawtograder created on `forgejoUrl` map back to a user (#1110). Pawtograder's own Forgejo
  * admin has no such account, so its dispatches match nobody, as the GitHub bot does.
@@ -1470,6 +1465,12 @@ export async function findActorUserId(
   return data?.user_id ?? null;
 }
 
+/**
+ * Binds a verified job token to the repository it names. `repositories.repository` holds bare
+ * `owner/name`, which can exist on both hosts, so the token's provider must match the row's
+ * `git_provider`. A handout repository has no row, so it takes the `git_provider` of the assignments
+ * that use it as their template (#1440). Anything else without a row (grader, E2E) is on GitHub.
+ */
 export async function assertJobTokenMatchesRepository(
   supabase: SupabaseClient<Database>,
   token: { repository: string; provider: JobTokenProvider },
@@ -1482,7 +1483,18 @@ export async function assertJobTokenMatchesRepository(
     Sentry.captureException(error, scope);
     throw new UserVisibleError(`Failed to query repositories: ${error.message}`);
   }
-  const providers = data?.length ? data.map((row) => row.git_provider) : ["github"];
+  let providers = data?.map((row) => row.git_provider) ?? [];
+  if (providers.length === 0) {
+    const { data: handouts, error: handoutError } = await supabase
+      .from("assignments")
+      .select("git_provider")
+      .eq("template_repo", token.repository);
+    if (handoutError) {
+      Sentry.captureException(handoutError, scope);
+      throw new UserVisibleError(`Failed to query assignments: ${handoutError.message}`);
+    }
+    providers = handouts?.length ? [...new Set(handouts.map((row) => row.git_provider))] : ["github"];
+  }
   if (!providers.includes(token.provider)) {
     throw new JobTokenRejectedError(
       "provider",

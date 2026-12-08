@@ -1,6 +1,6 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2";
-import * as Sentry from "npm:@sentry/deno";
+import * as Sentry from "npm:@sentry/deno@10.10.0";
 import type { Database } from "../_shared/SupabaseTypes.d.ts";
 import type { Json } from "../_shared/SupabaseTypes.d.ts";
 import type { ExamAsyncEnvelope, FinalizeArgs, MatchArgs, ProcessPageArgs } from "../_shared/ExamAsyncTypes.ts";
@@ -11,10 +11,13 @@ import {
   ProviderTransientError,
   wordsInRegion,
   type NormRect,
-  type PageImage,
-  type WordBox
+  type PageImage
 } from "../_shared/examVision.ts";
 import { assertScanPathInScope, ScanPathRejectedError, type ScanScope } from "../_shared/examScanPath.ts";
+import { mapRectToScan, wordsToTemplate } from "../_shared/examRegistration.ts";
+import { alignBatch, loadTemplates, ocrWords, requireAligned, toOcrData } from "./pageAlignment.ts";
+import { downloadImage, downloadImageCached } from "./storage.ts";
+import { holdLease, type Lease } from "../_shared/examWorkerLease.ts";
 
 declare const EdgeRuntime: { waitUntil(promise: Promise<unknown>): void };
 
@@ -42,6 +45,31 @@ type QueueMessage = {
 
 type Admin = SupabaseClient<Database>;
 
+// ---------------------------------------------------------------------------
+// Claims (#1158)
+// ---------------------------------------------------------------------------
+// A read claims one message for READ_VISIBILITY_SECONDS. process_page and match then hold it on a
+// renewable lease (../_shared/examWorkerLease.ts), so a worker that stops hands it back in about
+// LEASE_SECONDS. Every other method keeps the read's window and runs exactly as before.
+const LEASED_METHODS: ReadonlySet<string> = new Set(["process_page", "match"]);
+const READ_VISIBILITY_SECONDS = 120;
+// The same per-invocation cap as the previous 50 reads of 5.
+const MAX_MESSAGES_PER_INVOCATION = 250;
+// A storage read in OCR or match that has not finished by then fails (storage.ts): with the lease
+// renewing, a download that never returns would otherwise hold the message until the isolate dies.
+const LEASED_DOWNLOAD_TIMEOUT_MS = 60_000;
+
+// The claim a handler runs under. `checked` is true when the lease's first call established that
+// the claim-checked functions exist (examWorkerLease.ts, ClaimMode "leased"): then every queue
+// disposition, batch status, link and suggestion write for this message goes through them, so a
+// worker that has lost the message changes nothing. When false (finalize and the other methods,
+// or a lease that found the functions missing) the writes are the ones the worker always made.
+type Claim = { msgId: number; readCt: number; checked: boolean };
+
+// Another reader holds this message now. The handler stops without requeueing, dead-lettering or
+// archiving: those belong to the reader that holds it.
+class NotOwnerError extends Error {}
+
 /**
  * Matching refused to regroup pages because the grouping would change the pages of an exam a human
  * confirmed or skipped, or that has been finalized (exam_link_scan_groups, errcode EX409). Retrying
@@ -54,6 +82,21 @@ class ScanGroupChangeRejectedError extends ScanPathRejectedError {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Logging (#1157)
+// ---------------------------------------------------------------------------
+// This worker had three console statements and all three sat on error paths, so a run that went
+// wrong showed nothing at all. In the CI run for #1088 (run 40775885939) it was invoked 197 times
+// and printed not one line of its own, while discord-async-worker logged every pass beside it. The
+// cause was getExamVisionProvider() throwing because EXAM_VISION_PROVIDER was unset, which one line
+// would have said outright; instead the only symptom was a batch sitting at "ocr".
+//
+// These lines answer one question: did it run, and what did it see. The prefix follows the
+// [scope] convention discord-async-worker uses, so the two read the same way in one log artifact.
+function log(message: string): void {
+  console.log(`[exam-async-worker] ${message}`);
+}
+
 async function archive(admin: Admin, msgId: number): Promise<void> {
   // The one queue call whose error is deliberately ignored. A failed archive leaves the message
   // to be redelivered and the handler re-run, which every handler here is written to tolerate
@@ -62,16 +105,10 @@ async function archive(admin: Admin, msgId: number): Promise<void> {
   await admin.schema("pgmq_public").rpc("archive", { queue_name: QUEUE, message_id: msgId });
 }
 
-async function requeue(admin: Admin, env: ExamAsyncEnvelope, delaySeconds: number): Promise<void> {
-  // Preserve the (method, args) pairing of the discriminated envelope; only bump retry_count.
-  const next = { ...env, retry_count: (env.retry_count ?? 0) + 1 };
-  await sendEnvelope(admin, next, delaySeconds);
-}
-
-// Park a message without spending its transient-error budget: bumps ocr_waits, not retry_count.
-async function requeueWaitingForOcr(admin: Admin, env: ExamAsyncEnvelope, delaySeconds: number): Promise<void> {
-  const next = { ...env, ocr_waits: (env.ocr_waits ?? 0) + 1 };
-  await sendEnvelope(admin, next, delaySeconds);
+// A retry of this message: the same (method, args) pairing of the discriminated envelope, with
+// retry_count bumped. (An OCR wait bumps ocr_waits instead, so it spends no retry budget; doMatch.)
+async function retry(admin: Admin, claim: Claim, env: ExamAsyncEnvelope, delaySeconds: number): Promise<void> {
+  await replace(admin, claim, { ...env, retry_count: (env.retry_count ?? 0) + 1 }, delaySeconds);
 }
 
 async function sendEnvelope(admin: Admin, next: ExamAsyncEnvelope, delaySeconds: number): Promise<void> {
@@ -151,28 +188,94 @@ async function setBatchError(admin: Admin, batchId: number, message: string): Pr
   if (updErr) throw new Error(`mark batch ${batchId} errored failed: ${updErr.message}`);
 }
 
-async function downloadImage(admin: Admin, bucket: string, path: string): Promise<Uint8Array> {
-  const { data, error } = await admin.storage.from(bucket).download(path);
-  if (error || !data) throw new Error(`download ${bucket}/${path} failed: ${error?.message}`);
-  return new Uint8Array(await data.arrayBuffer());
+// The dispositions, claim-checked when the claim is (pgmq_public.exam_worker_ack / _requeue,
+// public.exam_worker_give_up), else the calls the worker always made.
+//
+// ack is for a checked claim only; an unchecked one archives as before (processMessage). A failed
+// ack throws, as replace and giveUp do, and processMessage calls it after the handler's try, so the
+// failure reaches runBatch rather than the retry path: runBatch restores the read's window, so the
+// message is redelivered at the read window's pace, not after the last 30 s lease, and read_ct is
+// not spent faster than before. If the ack did commit, the restore finds the message gone.
+async function ack(admin: Admin, claim: Claim): Promise<void> {
+  const { data, error } = await admin
+    .schema("pgmq_public")
+    .rpc("exam_worker_ack", { p_msg_id: claim.msgId, p_read_ct: claim.readCt });
+  if (error) throw new Error(`ack of msg ${claim.msgId} failed: ${error.message}`);
+  if (data === "not_owner") log(`ack of msg ${claim.msgId}: another reader holds it now`);
 }
 
-// Download an image at most once per cache. Lets a single doMatch group / finalize pass
-// reuse the same page bytes (e.g. SIS-id and name regions on one page, or a page that is
-// both copied to submission-files and read for answer structuring) instead of re-fetching.
-// Caches the in-flight promise so even concurrent reads of one path share a single fetch.
-function downloadImageCached(
-  admin: Admin,
-  cache: Map<string, Promise<Uint8Array>>,
-  bucket: string,
-  path: string
-): Promise<Uint8Array> {
-  let pending = cache.get(path);
-  if (!pending) {
-    pending = downloadImage(admin, bucket, path);
-    cache.set(path, pending);
+// Replace this message with `next`, visible after `delaySeconds`.
+async function replace(admin: Admin, claim: Claim, next: ExamAsyncEnvelope, delaySeconds: number): Promise<void> {
+  if (!claim.checked) {
+    await sendEnvelope(admin, next, delaySeconds);
+    await archive(admin, claim.msgId);
+    return;
   }
-  return pending;
+  const { data, error } = await admin.schema("pgmq_public").rpc("exam_worker_requeue", {
+    p_msg_id: claim.msgId,
+    p_read_ct: claim.readCt,
+    p_message: next as unknown as Json,
+    p_delay: delaySeconds
+  });
+  // Throwing keeps the original, as sendEnvelope does.
+  if (error) throw new Error(`requeue ${next.method} (batch ${next.batch_id}) failed: ${error.message}`);
+  if (data === "not_owner") log(`requeue of msg ${claim.msgId}: another reader holds it now`);
+}
+
+async function giveUp(admin: Admin, claim: Claim, env: ExamAsyncEnvelope, error: unknown): Promise<void> {
+  const message = error instanceof Error ? error.message : String(error);
+  if (!claim.checked) {
+    if (env.batch_id) await setBatchError(admin, env.batch_id, message);
+    await deadLetter(admin, env, claim.msgId, error);
+    await archive(admin, claim.msgId);
+    return;
+  }
+  const { data, error: rpcErr } = await admin.rpc("exam_worker_give_up", {
+    p_msg_id: claim.msgId,
+    p_read_ct: claim.readCt,
+    p_batch_id: env.batch_id ?? undefined,
+    p_error_message: message,
+    p_error_type: error instanceof Error ? error.constructor.name : "Unknown",
+    p_envelope: env as unknown as Json,
+    p_method: env.method,
+    p_retry_count: env.retry_count ?? 0,
+    p_class_id: env.class_id ?? undefined,
+    p_debug_id: env.debug_id ?? undefined
+  });
+  // As setBatchError and deadLetter do: throwing leaves the message to come back and give up again.
+  if (rpcErr) throw new Error(`give up msg ${claim.msgId} failed: ${rpcErr.message}`);
+  if (data === "not_owner") log(`give-up of msg ${claim.msgId}: another reader holds it now; leaving it to them`);
+  else if (typeof data === "string" && data !== "given_up") {
+    // One of the two dead-letter records failed (the other was written). Reported as deadLetter
+    // reports it: a log line and a Sentry event.
+    console.error(`exam-async-worker give-up for msg ${claim.msgId}: ${data}`);
+    Sentry.captureException(new Error(`dead-letter record failed for msg ${claim.msgId}: ${data}`));
+  }
+}
+
+// Match's batch status writes ('matching', 'review'), only from MATCHABLE_STATUSES as before.
+// Returns whether a row moved; throws NotOwnerError when another reader holds the message.
+async function setMatchStatus(admin: Admin, claim: Claim, batchId: number, status: "matching" | "review") {
+  if (!claim.checked) {
+    const { data, error } = await admin
+      .from("exam_scan_batches")
+      .update({ status })
+      .eq("id", batchId)
+      .in("status", MATCHABLE_STATUSES)
+      .select("id");
+    if (error) throw new Error(`set batch ${batchId} to ${status} failed: ${error.message}`);
+    return (data?.length ?? 0) > 0;
+  }
+  const { data, error } = await admin.rpc("exam_worker_set_batch_status", {
+    p_msg_id: claim.msgId,
+    p_read_ct: claim.readCt,
+    p_batch_id: batchId,
+    p_status: status,
+    p_from: MATCHABLE_STATUSES
+  });
+  if (error) throw new Error(`set batch ${batchId} to ${status} failed: ${error.message}`);
+  if (data === "not_owner") throw new NotOwnerError(`batch ${batchId}: match message taken over`);
+  return data === "applied";
 }
 
 // Which class, exam and batch a page's image_path must name (#1078). Taken from the batch row:
@@ -207,7 +310,7 @@ async function processPage(admin: Admin, batchId: number, args: ProcessPageArgs)
   if (page.ocr_data !== null) return;
 
   assertScanPathInScope(page.image_path, await loadScanScope(admin, batchId), `scan page ${page.id}`);
-  const bytes = await downloadImage(admin, "exam-scans", page.image_path);
+  const bytes = await downloadImage(admin, "exam-scans", page.image_path, LEASED_DOWNLOAD_TIMEOUT_MS);
   const img: PageImage = {
     name: page.image_path,
     bytes,
@@ -217,11 +320,18 @@ async function processPage(admin: Admin, batchId: number, args: ProcessPageArgs)
   const result = await provider.ocrImage(img);
   // Only while the page is still in this batch: if staff moved it during the OCR call, the result
   // belongs to no queued work and is dropped (a zero-row update is not an error).
+  //
+  // And only while the page has no OCR yet (#1158): the first result stored is kept. A worker whose
+  // lease lapsed during the provider call can finish after another worker stored this page's OCR,
+  // and match or finalize may already have read it. Both read the same image_path, and nothing
+  // clears ocr_data, so this changes nothing else: the early return above already skips a page
+  // that has OCR. Template pages are written the same way (pageAlignment.ts).
   const { error: updErr } = await admin
     .from("exam_scan_pages")
-    .update({ ocr_text: result.text, ocr_data: { words: result.words } as unknown as Json })
+    .update({ ocr_text: result.text, ocr_data: toOcrData(result.words) })
     .eq("id", args.scan_page_id)
-    .eq("batch_id", batchId);
+    .eq("batch_id", batchId)
+    .is("ocr_data", null);
   // Throw on write failure so the message is requeued, not archived (would lose the OCR).
   if (updErr) throw new Error(`persist OCR for scan page ${args.scan_page_id} failed: ${updErr.message}`);
 }
@@ -320,7 +430,13 @@ async function matchProfile(
 // need an attempt id on the message.
 const MATCHABLE_STATUSES = ["uploaded", "ocr", "matching"];
 
-async function doMatch(admin: Admin, env: ExamAsyncEnvelope, args: MatchArgs): Promise<void> {
+// Returns "replaced" when it re-queued itself (the message is then already archived).
+async function doMatch(
+  admin: Admin,
+  env: ExamAsyncEnvelope,
+  args: MatchArgs,
+  claim: Claim
+): Promise<"replaced" | undefined> {
   const classId = env.class_id;
   const provider = getExamVisionProvider();
   const { data: batch, error } = await admin
@@ -331,7 +447,7 @@ async function doMatch(admin: Admin, env: ExamAsyncEnvelope, args: MatchArgs): P
   if (error || !batch) throw new Error(`batch ${args.batch_id} not found`);
   // Before the OCR wait below, so a stale job cannot sit out the wait and then replace an existing
   // batch error with its own.
-  if (!MATCHABLE_STATUSES.includes(batch.status)) return;
+  if (!MATCHABLE_STATUSES.includes(batch.status)) return undefined;
 
   // Join the OCR fan-out before doing anything else. enqueue_exam_process_batch sends one
   // process_page message per page plus this single match message, with no ordering guarantee
@@ -353,21 +469,14 @@ async function doMatch(admin: Admin, env: ExamAsyncEnvelope, args: MatchArgs): P
         `batch ${batch.id} still has ${pendingOcr} page(s) without OCR after ${waits} waits; not advancing to review`
       );
     }
-    // Fresh message, then the dispatcher archives this copy on our normal return. Leave the
-    // batch status alone so the scans page keeps showing it as still processing.
-    await requeueWaitingForOcr(admin, env, OCR_WAIT_SECONDS);
-    return;
+    // A fresh message in this one's place. Leave the batch status alone so the scans page keeps
+    // showing it as still processing.
+    await replace(admin, claim, { ...env, ocr_waits: waits + 1 }, OCR_WAIT_SECONDS);
+    return "replaced";
   }
 
   // Conditional, so a batch that errored or completed since the check above stays as it is.
-  const { data: nowMatching, error: matchingErr } = await admin
-    .from("exam_scan_batches")
-    .update({ status: "matching" })
-    .eq("id", batch.id)
-    .in("status", MATCHABLE_STATUSES)
-    .select("id");
-  if (matchingErr) throw new Error(`set batch ${batch.id} to matching failed: ${matchingErr.message}`);
-  if (!nowMatching || nowMatching.length === 0) return;
+  if (!(await setMatchStatus(admin, claim, batch.id, "matching"))) return undefined;
 
   const perExam = Math.max(1, batch.pages_per_exam);
   const { data: pages, error: pagesErr } = await admin
@@ -391,13 +500,8 @@ async function doMatch(admin: Admin, env: ExamAsyncEnvelope, args: MatchArgs): P
     );
   }
   if (!pages || pages.length === 0) {
-    const { error: emptyReviewErr } = await admin
-      .from("exam_scan_batches")
-      .update({ status: "review" })
-      .eq("id", batch.id)
-      .in("status", MATCHABLE_STATUSES);
-    if (emptyReviewErr) throw new Error(`set empty batch ${batch.id} to review failed: ${emptyReviewErr.message}`);
-    return;
+    await setMatchStatus(admin, claim, batch.id, "review");
+    return undefined;
   }
   // Refuse a page count that is not a whole number of exams. Math.ceil below would otherwise
   // make the last group short, and that group sails through review and finalization with the
@@ -413,6 +517,16 @@ async function doMatch(admin: Admin, env: ExamAsyncEnvelope, args: MatchArgs): P
   // Check every page's image path before reading any of them for identity (#1078).
   const scanScope: ScanScope = { classId: batch.class_id, examId: batch.exam_id, batchId: batch.id };
   for (const p of pages) assertScanPathInScope(p.image_path, scanScope, `scan page ${p.id}`);
+
+  // Line every page up with its template page before reading any region; a page that cannot be
+  // refuses the batch (#1292). Before linking, so a refused batch creates no scanned exams.
+  const groupCount = Math.ceil(pages.length / perExam);
+  const groups = await alignBatch(
+    admin,
+    scanScope,
+    Array.from({ length: groupCount }, (_, g) => pages.slice(g * perExam, g * perExam + perExam)),
+    LEASED_DOWNLOAD_TIMEOUT_MS
+  );
 
   // identity regions (kind name/student_id) defined on the template. A template may
   // define one of each; when both exist we read each independently (they can sit on
@@ -435,7 +549,7 @@ async function doMatch(admin: Admin, env: ExamAsyncEnvelope, args: MatchArgs): P
   // Read the identity within one region (or the whole first page when region is null).
   const readRegionIdentity = async (
     region: IdRegion | undefined,
-    groupPages: typeof pages,
+    groupPages: (typeof groups)[number],
     cache: Map<string, Promise<Uint8Array>>
   ) => {
     const pageNumber = region?.page_number ?? 1;
@@ -452,28 +566,30 @@ async function doMatch(admin: Admin, env: ExamAsyncEnvelope, args: MatchArgs): P
           `has only ${groupPages.length} page(s); correct pages-per-exam or the region's page`
       );
     }
-    const bytes = await downloadImageCached(admin, cache, "exam-scans", page.image_path);
+    const bytes = await downloadImageCached(admin, cache, "exam-scans", page.image_path, LEASED_DOWNLOAD_TIMEOUT_MS);
     const img: PageImage = { name: page.image_path, bytes, width: page.width ?? 0, height: page.height ?? 0 };
-    const rect: NormRect | null = region
-      ? { x: region.x, y: region.y, width: region.width, height: region.height }
-      : null;
+    const rect: NormRect | null = region ? mapRectToScan(region, page.reg) : null;
     return provider.readIdentity(img, rect);
   };
 
   const roster = await loadRoster(admin, classId);
-  const groupCount = Math.ceil(pages.length / perExam);
-  const groups = Array.from({ length: groupCount }, (_, g) => pages.slice(g * perExam, g * perExam + perExam));
 
   // Create the scanned exams and link every group in one transaction (exam_link_scan_groups). It
   // refuses, as a whole, a grouping that would change the pages of an exam a human confirmed or
   // skipped, or that has been finalized: re-processing must not regroup those onto other pages.
   // Only pages still in this batch are linked; a short count (a page moved or deleted since the
   // load above) is a plain error, so the retry reloads the batch and its count check sees it.
-  const { data: linkedRows, error: linkErr } = await admin.rpc("exam_link_scan_groups", {
-    p_batch_id: batch.id,
-    p_groups: groups.map((groupPages, g) => ({ exam_index: g, page_ids: groupPages.map((p) => p.id) }))
-  });
+  const linkGroups = groups.map((groupPages, g) => ({ exam_index: g, page_ids: groupPages.map((p) => p.id) }));
+  const { data: linkedRows, error: linkErr } = claim.checked
+    ? await admin.rpc("exam_worker_link_scan_groups", {
+        p_msg_id: claim.msgId,
+        p_read_ct: claim.readCt,
+        p_batch_id: batch.id,
+        p_groups: linkGroups
+      })
+    : await admin.rpc("exam_link_scan_groups", { p_batch_id: batch.id, p_groups: linkGroups });
   if (linkErr) {
+    if (linkErr.code === "EX410") throw new NotOwnerError(`batch ${batch.id}: match message taken over`);
     if (linkErr.code === "EX409") throw new ScanGroupChangeRejectedError(`batch ${batch.id}: ${linkErr.message}`);
     throw new Error(`link scan pages for batch ${batch.id} failed: ${linkErr.message}`);
   }
@@ -523,17 +639,35 @@ async function doMatch(admin: Admin, env: ExamAsyncEnvelope, args: MatchArgs): P
     // this write and overwrite that decision with a fresh suggestion. The freeze trigger does
     // not cover it either -- that only engages once submission_id is set. Re-checking the status
     // in the WHERE clause closes the window instead of narrowing it.
-    const { error: matchErr } = await admin
-      .from("exam_scanned_submissions")
-      .update({
-        detected_name: detectedName ?? null,
-        detected_sis_id: detectedSisId ?? null,
-        matched_profile_id: match.profile_id,
-        match_confidence: match.confidence,
-        match_status: match.profile_id ? "suggested" : "unmatched"
-      })
-      .eq("id", scannedId)
-      .in("match_status", ["suggested", "unmatched"]);
+    const suggestion = {
+      detected_name: detectedName ?? null,
+      detected_sis_id: detectedSisId ?? null,
+      matched_profile_id: match.profile_id,
+      match_confidence: match.confidence,
+      match_status: match.profile_id ? "suggested" : "unmatched"
+    };
+    let matchErr: { message: string } | null = null;
+    if (claim.checked) {
+      // The same update, claim-checked (exam_worker_set_match_suggestion).
+      const { data: written, error } = await admin.rpc("exam_worker_set_match_suggestion", {
+        p_msg_id: claim.msgId,
+        p_read_ct: claim.readCt,
+        p_scanned_id: scannedId,
+        p_detected_name: suggestion.detected_name ?? undefined,
+        p_detected_sis_id: suggestion.detected_sis_id ?? undefined,
+        p_matched_profile_id: suggestion.matched_profile_id ?? undefined,
+        p_match_confidence: suggestion.match_confidence,
+        p_match_status: suggestion.match_status
+      });
+      if (written === "not_owner") throw new NotOwnerError(`batch ${batch.id}: match message taken over`);
+      matchErr = error;
+    } else {
+      ({ error: matchErr } = await admin
+        .from("exam_scanned_submissions")
+        .update(suggestion)
+        .eq("id", scannedId)
+        .in("match_status", ["suggested", "unmatched"]));
+    }
     // Throw on write failure so the message requeues instead of being archived with the
     // match result lost.
     if (matchErr) throw new Error(`persist match for scanned submission ${scannedId} failed: ${matchErr.message}`);
@@ -544,12 +678,8 @@ async function doMatch(admin: Admin, env: ExamAsyncEnvelope, args: MatchArgs): P
   // unconditional write would then stamp 'review' over 'completed' or 'error', hiding the
   // terminal result. Only advance from the states that precede review; 'error' is not one of them,
   // since staff recover an errored batch through enqueue_exam_process_batch, which resets it to 'ocr'.
-  const { error: reviewErr } = await admin
-    .from("exam_scan_batches")
-    .update({ status: "review" })
-    .eq("id", batch.id)
-    .in("status", MATCHABLE_STATUSES);
-  if (reviewErr) throw new Error(`set batch ${batch.id} to review failed: ${reviewErr.message}`);
+  await setMatchStatus(admin, claim, batch.id, "review");
+  return undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -657,12 +787,20 @@ async function finalize(admin: Admin, classId: number, batchId: number, args: Fi
   }
   // Check every page's image path before copying or structuring from any of them (#1078).
   for (const p of pages) assertScanPathInScope(p.image_path, scanScope, `scan page ${p.id}`);
+  // Line the pages up with the template as it is now, before creating anything. Staff can replace
+  // the template between match and finalize, so a page that no longer lines up refuses the batch
+  // before anything is created (#1292).
+  const [groupPages] = requireAligned(batchId, [pages], await loadTemplates(admin, scanScope), (p) => p.ocr_data);
 
   // Create the submission (fires submissions_after_insert_hook -> grading review).
   // exam_create_submission is idempotent: it returns the existing submission_id if the
-  // row already exists, so a retried finalize reuses the same submission.
+  // row already exists, so a retried finalize reuses the same submission. Everything below
+  // (storage keys, file rows, the artifact) is written under profileId, so the RPC is told
+  // which student this read found and refuses if the match changed since (#1270); the
+  // retry then reads the row again.
   const { data: subId, error: rpcErr } = await admin.rpc("exam_create_submission", {
-    p_scanned_submission_id: scanned.id
+    p_scanned_submission_id: scanned.id,
+    p_expected_profile_id: profileId
   });
   if (rpcErr || !subId) throw new Error(`exam_create_submission failed: ${rpcErr?.message}`);
   const submissionId = subId as number;
@@ -672,7 +810,6 @@ async function finalize(admin: Admin, classId: number, batchId: number, args: Fi
   // a crash) re-runs them safely. pageBytes fetches each page image at most once.
   {
     const pageBytes = new Map<string, Promise<Uint8Array>>();
-    const groupPages = pages;
 
     // Idempotent rebuild WITHOUT deleting existing rows: a blanket delete of the
     // submission's files would fail once a grader has commented on a page (the
@@ -742,11 +879,18 @@ async function finalize(admin: Admin, classId: number, batchId: number, args: Fi
       const examPageNo = Math.max(1, r.page_number);
       const page = groupPages[examPageNo - 1];
       if (!page) continue;
-      const words = ((page.ocr_data as { words?: WordBox[] } | null)?.words ?? []) as WordBox[];
-      const rect: NormRect = { x: r.x, y: r.y, width: r.width, height: r.height };
-      const ocrText = wordsInRegion(words, rect);
+      // Read the region as drawn, against this scan's words moved into template space. `rect` is
+      // where the region sits on the scan, for the model and the grader's crop.
+      const drawn: NormRect = { x: r.x, y: r.y, width: r.width, height: r.height };
+      const ocrText = wordsInRegion(wordsToTemplate(ocrWords(page.ocr_data), page.reg), drawn);
+      const rect = mapRectToScan(drawn, page.reg);
       let structuredValue: unknown = ocrText;
-      const answerType = (r.exam_questions as unknown as { answer_type: string | null } | null)?.answer_type ?? null;
+      const question = r.exam_questions as unknown as { answer_type: string | null; label: string | null } | null;
+      const answerType = question?.answer_type ?? null;
+      // The instructor's name for the question (#1072). Carried into the artifact because the
+      // grader view has nothing else to show: it had only exam_question_id, which is a database
+      // id, so headings read "Question 38" for a question the instructor called Q1.
+      const label = question?.label?.trim() || null;
       if (answerType && answerType !== "free_text" && ocrText) {
         try {
           const bytes = await downloadImageCached(admin, pageBytes, "exam-scans", page.image_path);
@@ -769,6 +913,7 @@ async function finalize(admin: Admin, classId: number, batchId: number, args: Fi
       }
       questions.push({
         exam_question_id: r.exam_question_id,
+        label,
         page_number: examPageNo,
         region: rect,
         ocr_text: ocrText,
@@ -807,18 +952,21 @@ async function finalize(admin: Admin, classId: number, batchId: number, args: Fi
 // ---------------------------------------------------------------------------
 // Dispatch one message
 // ---------------------------------------------------------------------------
-async function processMessage(admin: Admin, msg: QueueMessage, scope: Sentry.Scope): Promise<void> {
+async function processMessage(admin: Admin, msg: QueueMessage, scope: Sentry.Scope, claim: Claim): Promise<void> {
   const env = msg.message;
   scope.setTag("exam_method", env.method);
   scope.setTag("batch_id", String(env.batch_id));
+  // #1293: every captureException below is a give-up. This says whether the budget ran out on the
+  // first failure or the sixth, which is the difference between a hard failure and a provider
+  // having a bad few minutes -- the context the per-retry events used to carry before they stopped
+  // being sent.
+  scope.setTag("attempt", String((env.retry_count ?? 0) + 1));
 
   // poison-pill protection
   if (msg.read_ct >= PGMQ_MAX_READ_CT) {
     const err = new Error(`read_ct=${msg.read_ct} exceeded max — DLQ`);
     Sentry.captureException(err, scope);
-    if (env.batch_id) await setBatchError(admin, env.batch_id, err.message);
-    await deadLetter(admin, env, msg.msg_id, err);
-    await archive(admin, msg.msg_id);
+    await giveUp(admin, claim, env, err);
     return;
   }
 
@@ -827,21 +975,27 @@ async function processMessage(admin: Admin, msg: QueueMessage, scope: Sentry.Sco
     if (env.method === "process_page") {
       await processPage(admin, env.batch_id, env.args);
     } else if (env.method === "match") {
-      await doMatch(admin, env, env.args);
+      if ((await doMatch(admin, env, env.args, claim)) === "replaced") return;
     } else if (env.method === "finalize") {
       await finalize(admin, env.class_id, env.batch_id, env.args);
     } else {
       throw new Error(`unknown method ${(env as { method: string }).method}`);
     }
-    await archive(admin, msg.msg_id);
+    // Unchecked (finalize, other methods, legacy mode): archived here, inside the try, exactly as
+    // before #1158. A checked claim is acked after the catch below.
+    if (!claim.checked) await archive(admin, msg.msg_id);
   } catch (error) {
+    if (error instanceof NotOwnerError) {
+      // Another reader holds this message now (#1158); it disposes of it. Writes this reader made
+      // before finding out were all made while it still held the message.
+      log(`${error.message} (msg ${msg.msg_id}); stopping, leaving the message to its holder`);
+      return;
+    }
     if (error instanceof ScanPathRejectedError) {
       // A rejected scan path rejects again on every retry, so surface it on the batch now
       // instead of after five retries.
       Sentry.captureException(error, scope);
-      if (env.batch_id) await setBatchError(admin, env.batch_id, error.message);
-      await deadLetter(admin, env, msg.msg_id, error);
-      await archive(admin, msg.msg_id);
+      await giveUp(admin, claim, env, error);
       return;
     }
     if (error instanceof ProviderRateLimitError) {
@@ -849,68 +1003,124 @@ async function processMessage(admin: Admin, msg: QueueMessage, scope: Sentry.Sco
       // permanently-exhausted quota can't requeue forever.
       if ((env.retry_count ?? 0) >= MAX_RATE_LIMIT_RETRIES) {
         Sentry.captureException(error, scope);
-        if (env.batch_id)
-          await setBatchError(admin, env.batch_id, error instanceof Error ? error.message : String(error));
-        await deadLetter(admin, env, msg.msg_id, error);
-        await archive(admin, msg.msg_id);
+        await giveUp(admin, claim, env, error);
         return;
       }
-      // requeue this message with the provider's backoff; archive the current copy
-      await requeue(admin, env, error.retryAfterSeconds);
-      await archive(admin, msg.msg_id);
+      // requeue this message with the provider's backoff; archive the current copy.
+      // This path never captured, so #1293 changes nothing here beyond making the retry visible
+      // in the logs the same way the transient path below now is. Logged separately from that
+      // one because a run full of rate limits means the quota is too small, while a run full of
+      // transient errors means the provider is unwell, and those want different responses.
+      log(
+        `rate-limit retry ${(env.retry_count ?? 0) + 1} for ${env.method} ` +
+          `(batch ${env.batch_id}) in ${error.retryAfterSeconds}s`
+      );
+      await retry(admin, claim, env, error.retryAfterSeconds);
       return;
     }
     const retryCount = env.retry_count ?? 0;
     if (retryCount >= 5) {
       Sentry.captureException(error, scope);
-      if (env.batch_id)
-        await setBatchError(admin, env.batch_id, error instanceof Error ? error.message : String(error));
-      await deadLetter(admin, env, msg.msg_id, error);
-      await archive(admin, msg.msg_id);
+      await giveUp(admin, claim, env, error);
       return;
     }
     // transient: requeue with exponential backoff
-    Sentry.captureException(error, scope);
+    //
+    // #1293: deliberately no captureException. Reaching here is the backoff working, not a
+    // failure -- the message is requeued and the next attempt usually succeeds. #1132 made
+    // transient provider failures propagate here instead of being swallowed, so capturing meant a
+    // 200-student finalize (about 1800 provider calls) could raise hundreds of Sentry events for
+    // a condition handled correctly and silently, burying the give-up paths above that actually
+    // need triage.
+    //
+    // The retry stays observable without them: this line makes the rate queryable in the function
+    // logs, and the `attempt` tag set at the top of this function tells any event that IS captured
+    // how many tries the message had already used.
     const delay = Math.min(300, 10 * Math.pow(2, retryCount));
-    await requeue(admin, env, delay);
-    await archive(admin, msg.msg_id);
+    log(
+      `retry ${retryCount + 1} for ${env.method} (batch ${env.batch_id}) in ${delay}s: ` +
+        `${error instanceof Error ? error.message : String(error)}`
+    );
+    await retry(admin, claim, env, delay);
+    return;
   }
+  // Only a handler that succeeded gets here: every branch of the catch above returns or throws.
+  if (claim.checked) await ack(admin, claim);
 }
 
 async function runBatch(): Promise<number> {
   const scope = new Sentry.Scope();
   scope.setTag("function", "exam-async-worker");
+  const startedAt = Date.now();
+  log("run start");
   const admin = createClient<Database>(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
 
   let processed = 0;
-  for (let pass = 0; pass < 50; pass++) {
+  // Counted separately because `processed` is incremented outside the try below, so it is really
+  // an attempt count. Reporting the two as one number would have the completion line claim work
+  // that threw and was left queued for redelivery, which is the opposite of what this ticket is
+  // for. Raised by CodeRabbit in review; the counter placement itself predates this change, so
+  // this reports around it rather than moving it.
+  let failed = 0;
+  // One message per read (#1158). A read starts its message's READ_VISIBILITY_SECONDS window, and
+  // messages are handled one after another, so reading 5 at once started the clock on 4 that were
+  // still waiting their turn: behind slow provider calls those came back while still queued and a
+  // second invocation ran them too, and an invocation that stopped stranded all 5 for the window.
+  while (processed < MAX_MESSAGES_PER_INVOCATION) {
     const { data, error } = await admin.schema("pgmq_public").rpc("read", {
       queue_name: QUEUE,
-      sleep_seconds: 120,
-      n: 5
+      sleep_seconds: READ_VISIBILITY_SECONDS,
+      n: 1
     });
     if (error) {
+      // Logged as well as captured. A failed read leaves `processed` where it was, so without this
+      // line the run is indistinguishable from an idle one, which is the misreading that cost an
+      // evening on #814.
+      console.error(`[exam-async-worker] queue read failed after ${processed} message(s): ${error.message}`);
       Sentry.captureException(error, scope);
       break;
     }
-    const messages = (data ?? []) as QueueMessage[];
-    if (messages.length === 0) break;
-    for (const msg of messages) {
-      // Isolate per-message failures. processMessage handles its own errors, but it can now
-      // throw on the way out: sendEnvelope throws when a requeue cannot be queued (deliberately,
-      // so the original is not archived without a replacement). Letting that escape would
-      // abandon the rest of this read batch. Nothing is lost either way -- an un-archived
-      // message reappears when its 120s visibility timeout lapses -- but the remaining
-      // messages should not have to wait for that.
-      try {
-        await processMessage(admin, msg, scope.clone());
-      } catch (error) {
-        Sentry.captureException(error, scope.clone());
-        console.error(`processMessage failed for msg ${msg.msg_id}; leaving it queued for redelivery`, error);
-      }
-      processed++;
+    const msg = ((data ?? []) as QueueMessage[])[0];
+    // What the read returned, not the queue's depth (#1157): an idle worker prints this straight
+    // after "run start", and a backed-up one prints a "handling" line per message first.
+    if (!msg) {
+      log("read 0 message(s)");
+      break;
     }
+    // processMessage handles its own errors, but it can throw on the way out: a requeue that
+    // cannot be queued throws (deliberately, so the original is not archived without a
+    // replacement). Catch it so the drain carries on. Nothing is lost: the message comes back.
+    let lease: Lease | undefined;
+    try {
+      // Printed before the handler runs, so a message that kills the isolate still leaves its
+      // own name in the log. read_ct is here because a climbing one is the shape of a poison
+      // pill. Inside the try because a message with a null body throws on env.method.
+      const env = msg.message;
+      log(
+        `handling ${env.method} msg_id=${msg.msg_id} batch=${env.batch_id} read_ct=${msg.read_ct}` +
+          (env.debug_id ? ` debug_id=${env.debug_id}` : "")
+      );
+      if (LEASED_METHODS.has(env.method)) lease = await holdLease(admin, QUEUE, msg);
+      const claim: Claim = { msgId: msg.msg_id, readCt: msg.read_ct, checked: lease?.mode === "leased" };
+      try {
+        await processMessage(admin, msg, scope.clone(), claim);
+      } catch (error) {
+        // It comes back after the read's window, as before the lease: coming back after
+        // LEASE_SECONDS would spend the poison-pill budget in minutes.
+        await lease?.release(READ_VISIBILITY_SECONDS);
+        lease = undefined;
+        throw error;
+      }
+    } catch (error) {
+      Sentry.captureException(error, scope.clone());
+      console.error(`processMessage failed for msg ${msg.msg_id}; leaving it queued for redelivery`, error);
+      failed++;
+    } finally {
+      await lease?.release();
+    }
+    processed++;
   }
+  log(`run done: ${processed} message(s) attempted, ${failed} failed, in ${Date.now() - startedAt}ms`);
   return processed;
 }
 
@@ -934,6 +1144,16 @@ Deno.serve((req) => {
       headers: { "Content-Type": "application/json" }
     });
   }
+  // Printed before the work is handed to the runtime, and deliberately paired with runBatch's own
+  // "run done" line. An invocation that prints this and never prints that one had its isolate
+  // reclaimed mid-flight, which is otherwise invisible: the 200 has already gone out.
+  //
+  // No source label. The obvious one is attractive and does not work: nothing sends
+  // x-invocation-source, and the cron job and all three triggers in exam_grading.sql send
+  // x-supabase-webhook-source: exam-async-worker, the same value for every one of them, so it
+  // cannot separate a cron tick from a trigger either. Telling the callers apart means changing
+  // what they send, which is a migration, and this change's rollback is a revert.
+  log("invocation accepted; work continues in waitUntil");
   EdgeRuntime.waitUntil(runBatch());
   return Promise.resolve(
     new Response(JSON.stringify({ message: "exam-async-worker started" }), {
