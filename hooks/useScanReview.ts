@@ -1,0 +1,395 @@
+"use client";
+
+import { toaster } from "@/components/ui/toaster";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
+import {
+  buildCategorizeContext,
+  eligibleForSubmission,
+  needsAcknowledgment,
+  type CategorizeContext,
+  type RosterStudent,
+  type ScanRow
+} from "@/lib/exam/scanReview";
+import {
+  confirmMatch,
+  enqueueFinalize,
+  findScanPage,
+  loadRoster as fetchRoster,
+  loadScans,
+  setMatch,
+  signScanPage,
+  skipScan
+} from "@/lib/exam/scanReviewData";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { createClient } from "@/utils/supabase/client";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+const POLL_MS = 4000;
+
+/**
+ * The row waiting for "Confirm anyway" after a name mismatch, and what the instructor is
+ * acknowledging: this student for this scanned name. A re-detected name or another pick needs a new
+ * acknowledgment.
+ */
+export type PendingAcknowledgment = { id: number; profileId: string; detectedName: string | null };
+
+/**
+ * The dialog open over the scan table. The spot-check (S4), duplicate warning (S6), review summary
+ * (S7) and finalize progress (S8) dialogs add their own kinds here in their tickets.
+ */
+export type ScanReviewDialog = { kind: "scan"; examIndex: number; url: string | null; error: string | null };
+
+/** Everything the view can ask for. The view calls these and never talks to Supabase. */
+export type ScanReviewActions = {
+  /** Selects a scan, or clears the selection with null. */
+  select(id: number | null): void;
+  /** Selects the next scan in exam order; the first one when none is selected. */
+  selectNext(): void;
+  /** Selects the previous scan in exam order; the last one when none is selected. */
+  selectPrev(): void;
+  /**
+   * Confirms the scan's student. When the scanned name does not name that student, opens the
+   * "Confirm anyway" prompt instead; confirming again with what was acknowledged writes it.
+   */
+  confirm(id: number, acknowledged?: Omit<PendingAcknowledgment, "id">): Promise<void>;
+  /** Closes the "Confirm anyway" prompt on this row, writing nothing. */
+  cancelAcknowledgment(id: number): void;
+  /** Flags the scan (stored as skipped), which leaves it out of submission creation. */
+  flag(id: number): Promise<void>;
+  /** Not implemented yet: SCRUM-15. */
+  unflag(id: number): Promise<void>;
+  /** Picks a student for the scan, or clears the pick with null. */
+  assignStudent(id: number, profileId: string | null): Promise<void>;
+  /** Not implemented yet: SCRUM-17. */
+  confirmAllConfident(): Promise<void>;
+  /** Opens the scan image dialog for this scan. */
+  viewScan(id: number): Promise<void>;
+  /** Reports that the scan image in the open dialog failed to load. */
+  scanImageFailed(): void;
+  /** Not implemented yet: SCRUM-18. */
+  openSummary(): void;
+  /** Queues submission creation for every confirmed, unfinalized scan in the batch. */
+  finalize(): Promise<void>;
+  /** Closes the open dialog. */
+  closeDialog(): void;
+  /** Reloads the scans and the batch, and the roster if it failed to load. */
+  refresh(): void;
+};
+
+/** Throws, so a teammate's action that is wired up before it is built fails loudly instead of doing nothing. */
+function notImplemented(action: string, ticket: string): never {
+  throw new Error(`useScanReview: ${action} is not implemented yet (${ticket}).`);
+}
+
+export function useScanReview({
+  batchId,
+  classId,
+  batchStatus,
+  onBatchChanged,
+  onAcknowledgmentClosed
+}: {
+  batchId: number;
+  classId: number;
+  /** The page's exam_scan_batches.status for this batch; scans reload whenever it changes. */
+  batchStatus: string;
+  /** Asks the page to reload the batch, after something here changed its status. */
+  onBatchChanged: () => Promise<void> | void;
+  /** Called after the "Confirm anyway" prompt on this row closes, so the view can move focus. */
+  onAcknowledgmentClosed?: (id: number) => void;
+}) {
+  const errorRole = useStaffErrorRole();
+  const [scans, setScans] = useState<ScanRow[]>([]);
+  const [roster, setRoster] = useState<RosterStudent[]>([]);
+  const [finalizeBusy, setFinalizeBusy] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [pendingAck, setPendingAck] = useState<PendingAcknowledgment | null>(null);
+  const [dialog, setDialog] = useState<ScanReviewDialog | null>(null);
+  const [selectedScanId, setSelectedScanId] = useState<number | null>(null);
+  const [scansError, setScansError] = useState<string | null>(null);
+  // A failed roster load is not an empty roster: say so, and keep retrying until it loads.
+  const [rosterError, setRosterError] = useState<string | null>(null);
+  // The batch status Create was clicked in, until the page reports a different one. If the
+  // page's reload after Create fails or is superseded, batchStatus still says 'review' and Create
+  // would be offered again, queueing every row a second time.
+  const [queuedFrom, setQueuedFrom] = useState<string | null>(null);
+  useEffect(() => {
+    setQueuedFrom((q) => (q !== null && q !== batchStatus ? null : q));
+  }, [batchStatus]);
+
+  const acknowledgmentClosed = useRef(onAcknowledgmentClosed);
+  useEffect(() => {
+    acknowledgmentClosed.current = onAcknowledgmentClosed;
+  }, [onAcknowledgmentClosed]);
+
+  // Latest load wins, and nothing is written after unmount (see scans/page.tsx).
+  const loadSeq = useRef(0);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
+    const result = await loadScans(createClient(), batchId);
+    if (!mounted.current || seq !== loadSeq.current) return;
+    // A failed refresh keeps the last rows instead of emptying the table.
+    setScansError(result.error);
+    if (result.error !== null) return;
+    setScans(result.data);
+    setLoaded(true);
+  }, [batchId]);
+
+  // The roster does not change while the page is open, so a successful load is kept and not repeated
+  // on every poll. A failed one is retried: by the poll below and by Refresh.
+  const rosterSeq = useRef(0);
+  const loadRoster = useCallback(async () => {
+    const seq = ++rosterSeq.current;
+    const result = await fetchRoster(createClient(), classId);
+    if (!mounted.current || seq !== rosterSeq.current) return;
+    setRosterError(result.error);
+    if (result.error !== null) return;
+    setRoster(result.data);
+  }, [classId]);
+  useEffect(() => {
+    void loadRoster();
+  }, [loadRoster]);
+
+  // Reload when the batch changes state, e.g. to completed while submissions were being created.
+  useEffect(() => {
+    void load();
+  }, [load, batchStatus]);
+
+  // While the worker creates submissions, rows change one at a time; follow them. Also keep polling
+  // while the last load failed: otherwise a failed reload (e.g. the one when the batch turns
+  // completed) would leave stale rows on screen with nothing scheduled to replace them.
+  // A tick is skipped while the previous poll is still out: if each request takes longer than
+  // POLL_MS, the next one would supersede it before it lands and nothing would ever update.
+  const polling = useRef(false);
+  const scansFailed = scansError !== null;
+  const rosterFailed = rosterError !== null;
+  useEffect(() => {
+    if (batchStatus !== "finalizing" && !scansFailed && !rosterFailed) return;
+    const t = setInterval(() => {
+      if (document.visibilityState !== "visible" || polling.current) return;
+      polling.current = true;
+      void Promise.all([load(), rosterFailed ? loadRoster() : undefined]).finally(() => {
+        polling.current = false;
+      });
+    }, POLL_MS);
+    return () => clearInterval(t);
+  }, [batchStatus, load, loadRoster, scansFailed, rosterFailed]);
+
+  const ctx: CategorizeContext = useMemo(() => buildCategorizeContext(roster), [roster]);
+
+  const assignStudent = useCallback(
+    async (id: number, profileId: string | null) => {
+      const row = scans.find((r) => r.id === id);
+      if (!row) return;
+      const result = await setMatch(createClient(), row, profileId);
+      if (result.error !== null) {
+        toaster.error({ title: "Update failed", description: result.error });
+        return;
+      }
+      if (!result.applied) toaster.error({ title: "This exam changed while you were choosing. Check it again." });
+      setPendingAck((p) => (p?.id === id ? null : p));
+      await load();
+    },
+    [scans, load]
+  );
+
+  // The prompt on screen, for cancelAcknowledgment to compare against without a stale closure.
+  const activePrompt = useRef<number | null>(null);
+  useEffect(() => {
+    activePrompt.current = pendingAck?.id ?? null;
+  }, [pendingAck]);
+  const cancelAcknowledgment = useCallback((id: number) => {
+    // Only this row's prompt: a confirm that settles late must not close one opened on another row,
+    // nor move focus away from it (the next Enter would then land on this row's Confirm).
+    if (activePrompt.current !== id) return;
+    setPendingAck((p) => (p?.id === id ? null : p));
+    acknowledgmentClosed.current?.(id);
+  }, []);
+
+  const confirm = useCallback(
+    async (id: number, acknowledged?: Omit<PendingAcknowledgment, "id">) => {
+      const row = scans.find((r) => r.id === id);
+      if (!row?.matched_profile_id) {
+        toaster.error({ title: "Pick a student first" });
+        return;
+      }
+      // A different name on the paper than the student picked needs a second, deliberate click (#1265).
+      const stillAcknowledged =
+        acknowledged?.profileId === row.matched_profile_id && acknowledged.detectedName === row.detected_name;
+      if (!stillAcknowledged && needsAcknowledgment(row, ctx)) {
+        setPendingAck({ id, profileId: row.matched_profile_id, detectedName: row.detected_name });
+        return;
+      }
+      const result = await confirmMatch(createClient(), { ...row, matched_profile_id: row.matched_profile_id });
+      if (acknowledged) cancelAcknowledgment(id);
+      if (result.error !== null) {
+        toaster.error({ title: "Confirm failed", description: result.error });
+        return;
+      }
+      if (!result.applied) toaster.error({ title: "This exam's match changed. Check it again before confirming." });
+      await load();
+    },
+    [scans, load, ctx, cancelAcknowledgment]
+  );
+
+  const flag = useCallback(
+    async (id: number) => {
+      const row = scans.find((r) => r.id === id);
+      if (!row) return;
+      const result = await skipScan(createClient(), row);
+      if (result.error !== null) {
+        toaster.error({ title: "Skip failed", description: result.error });
+        return;
+      }
+      if (!result.applied) toaster.error({ title: "This exam changed before it was skipped. Check it again." });
+      await load();
+    },
+    [scans, load]
+  );
+
+  // Only the latest click may fill the dialog, and not after it was closed.
+  const scanSeq = useRef(0);
+  const viewScan = useCallback(
+    async (id: number) => {
+      const row = scans.find((r) => r.id === id);
+      if (!row) return;
+      const seq = ++scanSeq.current;
+      setDialog({ kind: "scan", examIndex: row.exam_index, url: null, error: null });
+      const supabase = createClient();
+      const page = await findScanPage(supabase, row);
+      if (seq !== scanSeq.current) return;
+      if (page.error !== null) {
+        setDialog({ kind: "scan", examIndex: row.exam_index, url: null, error: page.error });
+        return;
+      }
+      const signed = await signScanPage(supabase, page.data);
+      if (seq !== scanSeq.current) return;
+      setDialog({ kind: "scan", examIndex: row.exam_index, url: signed.url, error: signed.error });
+    },
+    [scans]
+  );
+  const scanImageFailed = useCallback(() => {
+    setDialog((d) => (d?.kind === "scan" ? { ...d, url: null, error: "The image did not load." } : d));
+  }, []);
+  const closeDialog = useCallback(() => {
+    scanSeq.current++; // a response still on its way must not reopen it
+    setDialog(null);
+  }, []);
+
+  const finalize = useCallback(async () => {
+    setFinalizeBusy(true);
+    try {
+      const queued = await enqueueFinalize(createClient(), batchId);
+      toaster.success({ title: `Queued ${queued} submission(s) for creation` });
+      // Only a call that queued work moves the batch to 'finalizing'.
+      if (queued > 0) setQueuedFrom(batchStatus);
+      // The RPC moved the batch to 'finalizing'. Reload here and in the parent, so the page shows
+      // that and starts polling, instead of the review state it had before the click (#1262).
+      // Awaited, so Create stays disabled until the parent has seen 'finalizing'; otherwise a
+      // second click in that gap queues every row again.
+      await load();
+      await onBatchChanged();
+    } catch (e) {
+      toaster.error({ title: "Finalize failed", description: getUserFacingErrorMessage(e, { role: errorRole }) });
+      // A refusal usually means this screen is out of date, for example another grader's Retry
+      // processing is running. Reload so the page shows the batch as it is now.
+      await load();
+      await onBatchChanged();
+    } finally {
+      setFinalizeBusy(false);
+    }
+  }, [batchId, batchStatus, load, onBatchChanged, errorRole]);
+
+  const refresh = useCallback(() => {
+    // The batch too, so its badge and frozen state agree with the rows (#1262 step 5).
+    void load();
+    void onBatchChanged();
+    if (rosterError) void loadRoster();
+  }, [load, onBatchChanged, rosterError, loadRoster]);
+
+  const selectNext = useCallback(() => {
+    setSelectedScanId((current) => {
+      if (scans.length === 0) return current;
+      const i = scans.findIndex((r) => r.id === current);
+      return i === -1 ? scans[0].id : scans[Math.min(i + 1, scans.length - 1)].id;
+    });
+  }, [scans]);
+  const selectPrev = useCallback(() => {
+    setSelectedScanId((current) => {
+      if (scans.length === 0) return current;
+      const i = scans.findIndex((r) => r.id === current);
+      return i === -1 ? scans[scans.length - 1].id : scans[Math.max(i - 1, 0)].id;
+    });
+  }, [scans]);
+
+  const actions: ScanReviewActions = useMemo(
+    () => ({
+      select: setSelectedScanId,
+      selectNext,
+      selectPrev,
+      confirm,
+      cancelAcknowledgment,
+      flag,
+      unflag: async () => notImplemented("unflag", "SCRUM-15"),
+      assignStudent,
+      confirmAllConfident: async () => notImplemented("confirmAllConfident", "SCRUM-17"),
+      viewScan,
+      scanImageFailed,
+      openSummary: () => notImplemented("openSummary", "SCRUM-18"),
+      finalize,
+      closeDialog,
+      refresh
+    }),
+    [
+      selectNext,
+      selectPrev,
+      confirm,
+      cancelAcknowledgment,
+      flag,
+      assignStudent,
+      viewScan,
+      scanImageFailed,
+      finalize,
+      closeDialog,
+      refresh
+    ]
+  );
+
+  // Rows that are not FINALIZED, not rows without a submission id: see eligibleForSubmission.
+  const unfinalizedCount = eligibleForSubmission(scans).length;
+  const confirmedCount = scans.filter((r) => r.match_status === "confirmed").length;
+  const needStudentCount = scans.filter((r) => !r.matched_profile_id && r.match_status !== "skipped").length;
+  // The database refuses match edits once the batch is finalizing or completed
+  // (exam_scanned_submission_freeze_match), so the page does not offer them either. An errored batch
+  // is shown read-only too (#1270): its finalize messages may still be running, and the way back to
+  // editing is Retry processing, which returns it to review.
+  const matchesFrozen = batchStatus === "finalizing" || batchStatus === "completed" || batchStatus === "error";
+  const canFinalize =
+    !finalizeBusy && batchStatus !== "finalizing" && queuedFrom !== batchStatus && unfinalizedCount > 0;
+
+  return {
+    scans,
+    roster,
+    ctx,
+    loaded,
+    scansError,
+    rosterError,
+    busy: { finalize: finalizeBusy },
+    pendingAck,
+    dialog,
+    selectedScanId,
+    unfinalizedCount,
+    confirmedCount,
+    needStudentCount,
+    matchesFrozen,
+    canFinalize,
+    actions
+  };
+}
