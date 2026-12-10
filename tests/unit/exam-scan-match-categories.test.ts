@@ -9,6 +9,7 @@
 import {
   buildCategorizeContext,
   categorize,
+  confidentScans,
   countByCategory,
   eligibleForSubmission,
   needsAcknowledgment,
@@ -147,6 +148,46 @@ describe("review progress (I7, I3)", () => {
     expect(reviewProgress(confirmed)).toEqual({ reviewed: 1, total: 2 });
     const flaggedToo = [scan({ id: 1, match_status: "confirmed" }), scan({ id: 2, match_status: "skipped" })];
     expect(reviewProgress(flaggedToo)).toEqual({ reviewed: 2, total: 2 });
+  });
+});
+
+describe("Confirm all candidates (SCRUM-17)", () => {
+  it("offers a suggestion stored at 1 whose name names one roster student", () => {
+    expect(confidentScans([scan()], ctx).map((s) => s.id)).toEqual([1]);
+  });
+
+  it.each([0.9, 0.6, 0.5, 0, null])("never offers a suggestion stored at %p", (match_confidence) => {
+    expect(confidentScans([scan({ match_confidence })], ctx)).toEqual([]);
+  });
+
+  it("never offers a suggestion whose name disagrees, is missing, or is shared, even stored at 1", () => {
+    const rows = [
+      scan({ id: 1, detected_name: "Ada Byron" }),
+      scan({ id: 2, detected_name: null }),
+      scan({ id: 3, detected_name: "Alice Smith", matched_profile_id: "alice-1" })
+    ];
+    expect(confidentScans(rows, ctx)).toEqual([]);
+  });
+
+  it("never offers a scan that is unmatched, confirmed, skipped or created", () => {
+    const rows = [
+      scan({ id: 1, match_status: "unmatched", matched_profile_id: null }),
+      scan({ id: 2, match_status: "confirmed" }),
+      scan({ id: 3, match_status: "skipped" }),
+      scan({ id: 4, match_status: "suggested", submission_id: 7 })
+    ];
+    expect(confidentScans(rows, ctx)).toEqual([]);
+  });
+
+  it("is exactly the Confident category, in exam order", () => {
+    const rows = [
+      scan({ id: 1 }),
+      scan({ id: 2, exam_index: 1, match_confidence: 0.9 }),
+      scan({ id: 3, exam_index: 2 })
+    ];
+    const confident = rows.filter((r) => categorize(r, ctx) === "confident").map((r) => r.id);
+    expect(confidentScans(rows, ctx).map((s) => s.id)).toEqual(confident);
+    expect(confident).toEqual([1, 3]);
   });
 });
 

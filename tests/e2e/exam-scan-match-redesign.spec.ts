@@ -157,9 +157,114 @@ test.describe("Scan & Match redesign: review actions", () => {
   });
 });
 
+/** Each exam's match status in exam order, read from the database. */
+async function matchStatuses(batchId: number) {
+  const { data } = await supabase
+    .from("exam_scanned_submissions")
+    .select("match_status")
+    .eq("batch_id", batchId)
+    .order("exam_index");
+  return (data ?? []).map((r) => r.match_status);
+}
+
 test.describe("Scan & Match redesign: bulk confirmation", () => {
-  test.fixme("F11: Confirm all opens the spot-check dialog without changing matches", async () => {});
-  test.fixme("F12: accepting confirms all confident matches; cancelling changes none", async () => {});
+  /** Alice and Bob are Confident; the unknown sheet needs attention and is never offered. */
+  async function openWithTwoConfident(page: Page, label: string) {
+    const seeded = await seedUploadedBatch(label);
+    await processToReview(seeded.batchId);
+    await loginAsUser(page, seeded.instructor, seeded.course);
+    await page.goto(`/course/${seeded.course.id}/manage/assignments/${seeded.assignment.id}/exam/scans`);
+    // Counted once the roster loads; before that nothing is Confident.
+    await expect(page.getByRole("button", { name: "Confirm all (2)" })).toBeEnabled({ timeout: 15_000 });
+    expect(await matchStatuses(seeded.batchId)).toEqual(["suggested", "suggested", "unmatched"]);
+    return seeded;
+  }
+  const spotCheck = (page: Page) => page.getByRole("alertdialog", { name: "Confirm 2 confident matches?" });
+
+  test("F11: Confirm all opens the spot-check dialog without changing matches", async ({ page }) => {
+    test.setTimeout(150_000);
+    const { batchId } = await openWithTwoConfident(page, "redesign F11");
+    await page.getByRole("button", { name: "Confirm all (2)" }).click();
+    const dialog = spotCheck(page);
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole("row")).toHaveCount(3); // the header and the two Confident exams
+    await expect(dialog).toContainText("Alice Smith");
+    await expect(dialog).toContainText("Bob Jones");
+    await expect(dialog).not.toContainText("Nobody Here");
+    await expect(dialog).not.toContainText("%");
+    expect(await matchStatuses(batchId)).toEqual(["suggested", "suggested", "unmatched"]);
+  });
+
+  test("F12: accepting confirms all confident matches", async ({ page }) => {
+    test.setTimeout(150_000);
+    const { batchId } = await openWithTwoConfident(page, "redesign F12 accept");
+    await page.getByRole("button", { name: "Confirm all (2)" }).click();
+    await spotCheck(page).getByRole("button", { name: "Yes, confirm 2" }).click();
+    await expect(spotCheck(page)).toHaveCount(0);
+    await expect.poll(() => matchStatuses(batchId)).toEqual(["confirmed", "confirmed", "unmatched"]);
+    for (const n of [1, 2]) await expect(examRow(page, n).getByText("Validated", { exact: true })).toBeVisible();
+    await expect(examRow(page, 3).getByText("Needs Attention", { exact: true })).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: "reviewed" })).toContainText("2 of 3 reviewed");
+    await expect(page.getByRole("button", { name: "Confirm all (0)" })).toBeDisabled();
+  });
+
+  test("F12, I6: No and Esc close the spot-check and change no matches", async ({ page }) => {
+    test.setTimeout(150_000);
+    const { batchId } = await openWithTwoConfident(page, "redesign F12 cancel");
+    const confirmAll = page.getByRole("button", { name: "Confirm all (2)" });
+
+    await confirmAll.click();
+    await expect(spotCheck(page).getByRole("button", { name: "Yes, confirm 2" })).toBeVisible();
+    await spotCheck(page).getByRole("button", { name: "No" }).click();
+    await expect(spotCheck(page)).toHaveCount(0);
+
+    await confirmAll.click();
+    await expect(spotCheck(page)).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(spotCheck(page)).toHaveCount(0);
+
+    expect(await matchStatuses(batchId)).toEqual(["suggested", "suggested", "unmatched"]);
+    await expect(examRow(page, 1).getByText("Confident", { exact: true })).toBeVisible();
+  });
+
+  test("S4: Yes has focus when the spot-check opens, so Enter confirms", async ({ page }) => {
+    test.setTimeout(150_000);
+    const { batchId } = await openWithTwoConfident(page, "redesign S4 enter");
+    await page.getByRole("button", { name: "Confirm all (2)" }).click();
+    await expect(spotCheck(page).getByRole("button", { name: "Yes, confirm 2" })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect.poll(() => matchStatuses(batchId)).toEqual(["confirmed", "confirmed", "unmatched"]);
+  });
+
+  test("I9: while the update is out, Yes shows busy and a double click sends one update", async ({ page }) => {
+    test.setTimeout(150_000);
+    const { batchId } = await openWithTwoConfident(page, "redesign I9 confirm all");
+    // Hold the bulk update until the busy state has been checked.
+    const writes: string[] = [];
+    let release!: () => void;
+    const released = new Promise<void>((r) => (release = r));
+    await page.route("**/rest/v1/exam_scanned_submissions*", async (route) => {
+      if (route.request().method() !== "PATCH") return route.continue();
+      writes.push(route.request().url());
+      await released;
+      await route.continue();
+    });
+
+    await page.getByRole("button", { name: "Confirm all (2)" }).click();
+    const yes = spotCheck(page).getByRole("button", { name: /Yes, confirm 2/ });
+    await yes.dblclick();
+    await expect(yes).toBeDisabled();
+    await expect(yes).toHaveAttribute("data-loading", "");
+    await expect(spotCheck(page).getByRole("button", { name: "No" })).toBeDisabled();
+    // Esc can't close it mid-update: the result needs somewhere to show.
+    await page.keyboard.press("Escape");
+    await expect(spotCheck(page)).toBeVisible();
+
+    release();
+    await expect(spotCheck(page)).toHaveCount(0);
+    await expect.poll(() => matchStatuses(batchId)).toEqual(["confirmed", "confirmed", "unmatched"]);
+    expect(writes).toHaveLength(1);
+  });
 });
 
 test.describe("Scan & Match redesign: summary and finalization", () => {

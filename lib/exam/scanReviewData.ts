@@ -11,7 +11,7 @@
  */
 import type { Database } from "@/utils/supabase/SupabaseTypes";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import type { RosterStudent, ScanRow } from "./scanReview";
+import type { ConfidentScan, RosterStudent, ScanRow } from "./scanReview";
 
 type Client = SupabaseClient<Database>;
 
@@ -108,6 +108,38 @@ export async function confirmMatch(
   update = asShown(update, "detected_name", row.detected_name);
   update = asShown(update, "detected_sis_id", row.detected_sis_id);
   return writeResult(await update.select("id"));
+}
+
+/** A bulk write: how many rows it changed, or the error message when the request failed. */
+export type BulkWriteResult = { confirmed: number; error: null } | { confirmed: 0; error: string };
+
+/**
+ * Confirms the spot-checked Confident scans in one update (SCRUM-17). Guarded the way the screen
+ * decided they were Confident: still suggested, still stored as "SIS id and name agree" (1), and each
+ * still on the student the reviewer was shown, so a row another grader or the worker changed after the
+ * spot-check opened is left alone. Picking a student clears the stored confidence (setMatch), so a
+ * hand-picked row can never pass. Returns how many rows it confirmed, which may be fewer than given.
+ */
+export async function confirmConfidentScans(
+  supabase: Client,
+  rows: readonly ConfidentScan[]
+): Promise<BulkWriteResult> {
+  if (rows.length === 0) return { confirmed: 0, error: null };
+  // Profile ids are UUIDs and ids are integers, so neither needs quoting in the PostgREST filter.
+  const shownStudents = rows.map((r) => `and(id.eq.${r.id},matched_profile_id.eq.${r.matched_profile_id})`).join(",");
+  const { data, error } = await supabase
+    .from("exam_scanned_submissions")
+    .update({ match_status: "confirmed" })
+    .in(
+      "id",
+      rows.map((r) => r.id)
+    )
+    .eq("match_status", "suggested")
+    .eq("match_confidence", 1)
+    .or(shownStudents)
+    .select("id");
+  if (error) return { confirmed: 0, error: error.message };
+  return { confirmed: data?.length ?? 0, error: null };
 }
 
 /** Skips (flags) the scan as it was shown. A skipped scan is left out of submission creation. */

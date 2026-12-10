@@ -116,6 +116,18 @@ export function categorize(scan: ScanRow, ctx: CategorizeContext): ScanCategory 
   return decidedCategory(scan) ?? (isConfident(scan, ctx) ? "confident" : "needs_attention");
 }
 
+/** A scan with a student picked, as bulk confirmation needs it. */
+export type ConfidentScan = ScanRow & { matched_profile_id: string };
+
+/**
+ * The scans "Confirm all" offers (SCRUM-17): exactly the Confident category, in exam order. A row
+ * that needs a "Confirm anyway" acknowledgment, or whose SIS id and name did not both read and agree,
+ * is never in it.
+ */
+export function confidentScans(scans: readonly ScanRow[], ctx: CategorizeContext): ConfidentScan[] {
+  return scans.filter((scan): scan is ConfidentScan => decidedCategory(scan) === null && isConfident(scan, ctx));
+}
+
 /** Reviewed exams (Validated, Flagged and Created) out of every exam in the batch. */
 export function reviewProgress(scans: readonly ScanRow[]): { reviewed: number; total: number } {
   return {

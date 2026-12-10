@@ -4,18 +4,21 @@ import { toaster } from "@/components/ui/toaster";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 import {
   buildCategorizeContext,
+  confidentScans,
   countByCategory,
   eligibleForSubmission,
   needsAcknowledgment,
   reviewProgress,
   toReviewView,
   type CategorizeContext,
+  type ConfidentScan,
   type RosterStudent,
   type ScanCategory,
   type ScanReviewView,
   type ScanRow
 } from "@/lib/exam/scanReview";
 import {
+  confirmConfidentScans,
   confirmMatch,
   enqueueFinalize,
   findScanPage,
@@ -38,11 +41,17 @@ const POLL_MS = 4000;
  */
 export type PendingAcknowledgment = { id: number; profileId: string; detectedName: string | null };
 
+/** One Confident scan as the spot-check lists it: what was read and who it goes to, no confidence. */
+export type SpotCheckRow = { id: number; examIndex: number; detectedName: string | null; studentName: string | null };
+
 /**
- * The dialog open over the scan table. The spot-check (S4), duplicate warning (S6), review summary
- * (S7) and finalize progress (S8) dialogs add their own kinds here in their tickets.
+ * The dialog open over the scan table: the scan image, or the "Confirm all" spot-check (S4). The
+ * duplicate warning (S6), review summary (S7) and finalize progress (S8) dialogs add their own kinds
+ * here in their tickets.
  */
-export type ScanReviewDialog = { kind: "scan"; examIndex: number; url: string | null; error: string | null };
+export type ScanReviewDialog =
+  | { kind: "scan"; examIndex: number; url: string | null; error: string | null }
+  | { kind: "spotCheck"; rows: SpotCheckRow[]; error: string | null };
 
 /** Which rows the table shows: one review category, or every row. */
 export type CategoryFilter = ScanCategory | "all";
@@ -70,7 +79,12 @@ export type ScanReviewActions = {
   unflag(id: number): Promise<void>;
   /** Picks a student for the scan, or clears the pick with null. */
   assignStudent(id: number, profileId: string | null): Promise<void>;
-  /** Not implemented yet: SCRUM-17. */
+  /** Opens the spot-check listing every Confident scan. Writes nothing (F11). */
+  openSpotCheck(): void;
+  /**
+   * Confirms the scans the open spot-check lists, in one guarded update (F12). Runs once at a time:
+   * a second call while one is out does nothing.
+   */
   confirmAllConfident(): Promise<void>;
   /** Opens the scan image dialog for this scan. */
   viewScan(id: number): Promise<void>;
@@ -111,6 +125,7 @@ export function useScanReview({
   const [scans, setScans] = useState<ScanRow[]>([]);
   const [roster, setRoster] = useState<RosterStudent[]>([]);
   const [finalizeBusy, setFinalizeBusy] = useState(false);
+  const [confirmAllBusy, setConfirmAllBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [pendingAck, setPendingAck] = useState<PendingAcknowledgment | null>(null);
   const [dialog, setDialog] = useState<ScanReviewDialog | null>(null);
@@ -193,6 +208,12 @@ export function useScanReview({
   }, [batchStatus, load, loadRoster, scansFailed, rosterFailed]);
 
   const ctx: CategorizeContext = useMemo(() => buildCategorizeContext(roster), [roster]);
+
+  // The database refuses match edits once the batch is finalizing or completed
+  // (exam_scanned_submission_freeze_match), so the page does not offer them either. An errored batch
+  // is shown read-only too (#1270): its finalize messages may still be running, and the way back to
+  // editing is Retry processing, which returns it to review.
+  const matchesFrozen = batchStatus === "finalizing" || batchStatus === "completed" || batchStatus === "error";
 
   // What the view shows: every row with its category and without its confidence (SCRUM-5: staff
   // never see match_confidence), then only the rows in the chosen category.
@@ -300,8 +321,65 @@ export function useScanReview({
   const scanImageFailed = useCallback(() => {
     setDialog((d) => (d?.kind === "scan" ? { ...d, url: null, error: "The image did not load." } : d));
   }, []);
+  // The rows the open spot-check lists, with the stored fields its guarded update needs. Kept out of
+  // the dialog state so the view never holds a confidence. Yes confirms these rows, the ones the
+  // reviewer was shown, not whatever is Confident by the time Yes is pressed.
+  const spotChecked = useRef<ConfidentScan[]>([]);
+  // A ref as well as state: two clicks in one frame both see confirmAllBusy as false.
+  const confirmAllRunning = useRef(false);
+
+  const openSpotCheck = useCallback(() => {
+    if (matchesFrozen) return;
+    const rows = confidentScans(scans, ctx);
+    if (rows.length === 0) return;
+    spotChecked.current = rows;
+    setDialog({
+      kind: "spotCheck",
+      error: null,
+      rows: rows.map((r) => ({
+        id: r.id,
+        examIndex: r.exam_index,
+        detectedName: r.detected_name,
+        studentName: ctx.rosterName(r.matched_profile_id)
+      }))
+    });
+  }, [matchesFrozen, scans, ctx]);
+
+  const confirmAllConfident = useCallback(async () => {
+    if (confirmAllRunning.current) return;
+    const rows = spotChecked.current;
+    if (rows.length === 0) return;
+    confirmAllRunning.current = true;
+    setConfirmAllBusy(true);
+    try {
+      const result = await confirmConfidentScans(createClient(), rows);
+      if (result.error !== null) {
+        // Kept open with the reason, so the reviewer sees nothing was confirmed (I10).
+        setDialog((d) => (d?.kind === "spotCheck" ? { ...d, error: result.error } : d));
+        return;
+      }
+      spotChecked.current = [];
+      setDialog((d) => (d?.kind === "spotCheck" ? null : d));
+      if (result.confirmed === rows.length) {
+        toaster.success({ title: `Confirmed ${result.confirmed} exam(s)` });
+      } else {
+        toaster.error({
+          title: `Confirmed ${result.confirmed} of ${rows.length} exam(s)`,
+          description: "The others changed after the spot-check opened. Check them again."
+        });
+      }
+    } finally {
+      confirmAllRunning.current = false;
+      setConfirmAllBusy(false);
+      await load();
+    }
+  }, [load]);
+
   const closeDialog = useCallback(() => {
+    // The spot-check stays open while its update is out, so its result has somewhere to show.
+    if (confirmAllRunning.current) return;
     scanSeq.current++; // a response still on its way must not reopen it
+    spotChecked.current = [];
     setDialog(null);
   }, []);
 
@@ -366,7 +444,8 @@ export function useScanReview({
       flag,
       unflag: async () => notImplemented("unflag", "SCRUM-15"),
       assignStudent,
-      confirmAllConfident: async () => notImplemented("confirmAllConfident", "SCRUM-17"),
+      openSpotCheck,
+      confirmAllConfident,
       viewScan,
       scanImageFailed,
       openSummary: () => notImplemented("openSummary", "SCRUM-18"),
@@ -381,6 +460,8 @@ export function useScanReview({
       cancelAcknowledgment,
       flag,
       assignStudent,
+      openSpotCheck,
+      confirmAllConfident,
       viewScan,
       scanImageFailed,
       finalize,
@@ -393,11 +474,6 @@ export function useScanReview({
   const unfinalizedCount = eligibleForSubmission(scans).length;
   const confirmedCount = scans.filter((r) => r.match_status === "confirmed").length;
   const needStudentCount = scans.filter((r) => !r.matched_profile_id && r.match_status !== "skipped").length;
-  // The database refuses match edits once the batch is finalizing or completed
-  // (exam_scanned_submission_freeze_match), so the page does not offer them either. An errored batch
-  // is shown read-only too (#1270): its finalize messages may still be running, and the way back to
-  // editing is Retry processing, which returns it to review.
-  const matchesFrozen = batchStatus === "finalizing" || batchStatus === "completed" || batchStatus === "error";
   const canFinalize =
     !finalizeBusy && batchStatus !== "finalizing" && queuedFrom !== batchStatus && unfinalizedCount > 0;
 
@@ -409,12 +485,14 @@ export function useScanReview({
     categoryCounts,
     /** Reviewed (Validated, Flagged or Created) scans out of every scan in the batch. */
     progress,
+    /** How many scans "Confirm all" would offer: the Confident category. */
+    confidentCount: categoryCounts.confident,
     roster,
     ctx,
     loaded,
     scansError,
     rosterError,
-    busy: { finalize: finalizeBusy },
+    busy: { finalize: finalizeBusy, confirmAll: confirmAllBusy },
     pendingAck,
     dialog,
     /** The selected scan, or null when none is selected or the filter hides it. */
