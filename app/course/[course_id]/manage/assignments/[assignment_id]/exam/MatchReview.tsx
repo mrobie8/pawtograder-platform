@@ -41,6 +41,7 @@ export default function MatchReview({
     visibleRows,
     categoryFilter,
     categoryCounts,
+    progress,
     selectedScanId,
     roster,
     ctx,
@@ -75,8 +76,14 @@ export default function MatchReview({
           Create {unfinalizedCount} submission(s)
         </Button>
       </HStack>
-      {/* Always mounted, so screen readers announce the first progress text, not only changes. */}
-      <HStack role="status" gap={2}>
+      {/* Always mounted, so screen readers announce the first progress text, not only changes. The
+          counter waits for the first load, so it never says "0 of 0" for a batch that has exams. */}
+      <HStack role="status" gap={4} wrap="wrap">
+        {loaded && (
+          <Text fontSize="sm" fontWeight="medium">
+            {progress.reviewed} of {progress.total} reviewed
+          </Text>
+        )}
         {batchStatus === "finalizing" && (
           <>
             <Spinner size="xs" />

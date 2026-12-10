@@ -7,6 +7,7 @@ import {
   countByCategory,
   eligibleForSubmission,
   needsAcknowledgment,
+  reviewProgress,
   toReviewView,
   type CategorizeContext,
   type RosterStudent,
@@ -198,6 +199,8 @@ export function useScanReview({
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("all");
   const reviewRows: ScanReviewView[] = useMemo(() => scans.map((scan) => toReviewView(scan, ctx)), [scans, ctx]);
   const categoryCounts = useMemo(() => countByCategory(reviewRows), [reviewRows]);
+  // Counted over the whole batch, not the filtered rows: it says how much of the batch is reviewed.
+  const progress = useMemo(() => reviewProgress(scans), [scans]);
   const visibleRows = useMemo(
     () => (categoryFilter === "all" ? reviewRows : reviewRows.filter((row) => row.category === categoryFilter)),
     [reviewRows, categoryFilter]
@@ -404,6 +407,8 @@ export function useScanReview({
     visibleRows,
     categoryFilter,
     categoryCounts,
+    /** Reviewed (Validated, Flagged or Created) scans out of every scan in the batch. */
+    progress,
     roster,
     ctx,
     loaded,

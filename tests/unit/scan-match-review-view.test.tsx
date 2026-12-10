@@ -164,6 +164,21 @@ describe("review categories on every scan (I1)", () => {
   });
 });
 
+describe("review progress counter (I7)", () => {
+  it("shows the reviewed scans out of the batch in the status region", async () => {
+    await renderReview();
+    // Validated #6, Flagged #7 and Created #8 are reviewed.
+    expect(screen.getByRole("status")).toHaveTextContent("3 of 8 reviewed");
+  });
+
+  it("keeps counting the whole batch while a filter is on", async () => {
+    await renderReview();
+    const filters = screen.getByRole("group", { name: "Show exams by category" });
+    fireEvent.click(within(filters).getByRole("button", { name: "Confident (1)" }));
+    expect(screen.getByRole("status")).toHaveTextContent("3 of 8 reviewed");
+  });
+});
+
 describe("no confidence is shown (D4, changed in SCRUM-5)", () => {
   it("shows no percentage, score or SIS-matched note at any stored confidence", async () => {
     const { container } = await renderReview();
