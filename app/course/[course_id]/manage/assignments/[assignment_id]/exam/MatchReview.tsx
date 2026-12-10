@@ -1,5 +1,6 @@
 "use client";
 
+import { ScanCategoryFilter } from "@/components/exam/ScanCategoryFilter";
 import { ScanTable } from "@/components/exam/ScanTable";
 import {
   DialogBody,
@@ -37,6 +38,10 @@ export default function MatchReview({
   }, []);
   const {
     scans,
+    visibleRows,
+    categoryFilter,
+    categoryCounts,
+    selectedScanId,
     roster,
     ctx,
     loaded,
@@ -99,8 +104,15 @@ export default function MatchReview({
           Couldn&apos;t load the student list ({rosterError}). Retrying; until then no student can be picked.
         </Text>
       )}
+      <ScanCategoryFilter
+        value={categoryFilter}
+        counts={categoryCounts}
+        total={scans.length}
+        onChange={actions.setCategoryFilter}
+      />
       <ScanTable
-        scans={scans}
+        rows={visibleRows}
+        selectedScanId={selectedScanId}
         roster={roster}
         ctx={ctx}
         pendingAck={pendingAck}

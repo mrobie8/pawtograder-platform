@@ -1,4 +1,6 @@
-import { test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
+import { processToReview, seedUploadedBatch } from "./examScanFixture";
+import { loginAsUser, supabase } from "./TestingUtils";
 
 /**
  * Placeholder end-to-end tests for the Scan & Match redesign. Each test maps to a requirement in the
@@ -6,12 +8,114 @@ import { test } from "@playwright/test";
  * one is implemented. Seed data with the helpers in ./examScanFixture.ts (seedUploadedBatch,
  * processToReview) and sign in with the helpers in ./TestingUtils.ts, as exam-scan-review-ui.spec.ts does.
  */
+/** Exam #n's row in the review table, found by its exam cell (every row's picker lists every name). */
+function examRow(page: Page, n: number) {
+  return page
+    .locator("tr")
+    .filter({ visible: true })
+    .filter({ has: page.getByRole("cell", { name: `#${n}`, exact: true }) });
+}
+
+/**
+ * A batch with a scan in each category the worker and staff can produce here, as the worker leaves it
+ * and then as staff decide it:
+ * #1 Alice, SIS id and name agree: Confident. #2 Bob, same, then confirmed: Validated.
+ * #3 a sheet nobody on the roster wrote: Needs Attention. #4 another such sheet, then skipped: Flagged.
+ * Created needs a real submission; the finalize test in exam-scan-review-ui.spec.ts covers it.
+ */
+async function seedOneOfEachCategory(label: string) {
+  const seeded = await seedUploadedBatch(label, {
+    sheets: [
+      { sis: "alice", name: "Alice_Smith" },
+      { sis: "bob", name: "Bob_Jones" },
+      { sis: "unknown", name: "Nobody_Here" },
+      { sis: "unknown", name: "Smudged_Sheet" }
+    ]
+  });
+  await processToReview(seeded.batchId);
+  const decide = async (examIndex: number, match_status: string) => {
+    const { error } = await supabase
+      .from("exam_scanned_submissions")
+      .update({ match_status })
+      .eq("batch_id", seeded.batchId)
+      .eq("exam_index", examIndex);
+    expect(error).toBeNull();
+  };
+  await decide(1, "confirmed");
+  await decide(3, "skipped");
+  return seeded;
+}
+
+async function openScanMatch(page: Page, label: string) {
+  const seeded = await seedOneOfEachCategory(label);
+  await loginAsUser(page, seeded.instructor, seeded.course);
+  await page.goto(`/course/${seeded.course.id}/manage/assignments/${seeded.assignment.id}/exam/scans`);
+  // The roster loads after the rows; until it does, no suggestion can be Confident.
+  await expect(examRow(page, 1).getByText("Confident", { exact: true })).toBeVisible({ timeout: 15_000 });
+  return seeded;
+}
+
 test.describe("Scan & Match redesign: display and selection", () => {
   test.fixme("F1: lists the exam's scan batches with their statuses", async () => {});
-  test.fixme("F2: shows each scan's detected student, suggested match, and confidence", async () => {});
-  test.fixme("F3: selecting a scan shows its details and actions", async () => {});
-  test.fixme("I1: shows scans in Needs Attention, Confident, Validated, and Flagged categories", async () => {});
-  test.fixme("I2: highlights the selected scan", async () => {});
+
+  // D4 changed in SCRUM-5: staff never see the confidence, so F2 checks that none is shown.
+  test("F2: shows each scan's detected student and match, and no confidence", async ({ page }) => {
+    test.setTimeout(150_000);
+    await openScanMatch(page, "redesign F2");
+    await expect(examRow(page, 1)).toContainText("Alice Smith");
+    await expect(examRow(page, 1).getByLabel("Student for exam #1")).toBeVisible();
+    await expect(examRow(page, 3)).toContainText("Nobody Here");
+    const table = page
+      .locator("table")
+      .filter({ visible: true })
+      .filter({ has: page.getByText("#1", { exact: true }) });
+    await expect(table).not.toContainText("%");
+    await expect(table).not.toContainText(/confidence|SIS matched/i);
+  });
+
+  test("F3: selecting a scan shows its details and actions", async ({ page }) => {
+    test.setTimeout(150_000);
+    await openScanMatch(page, "redesign F3");
+    const row = examRow(page, 3);
+    await row.getByRole("cell", { name: "#3", exact: true }).click();
+    await expect(row).toHaveAttribute("aria-current", "true");
+    await expect(row).toContainText("Nobody Here");
+    for (const name of ["View scan", "Confirm", "Skip"]) await expect(row.getByRole("button", { name })).toBeVisible();
+  });
+
+  test("I1: shows scans in Needs Attention, Confident, Validated, and Flagged categories", async ({ page }) => {
+    test.setTimeout(150_000);
+    await openScanMatch(page, "redesign I1");
+    const expected = ["Confident", "Validated", "Needs Attention", "Flagged"];
+    for (const [i, label] of expected.entries())
+      await expect(examRow(page, i + 1).getByText(label, { exact: true })).toBeVisible();
+
+    // The filter narrows the table to one category, and every button counts its scans.
+    const filters = page.getByRole("group", { name: "Show exams by category" }).filter({ visible: true });
+    await filters.getByRole("button", { name: "Flagged (1)" }).click();
+    await expect(examRow(page, 4)).toBeVisible();
+    await expect(examRow(page, 1)).toHaveCount(0);
+    await filters.getByRole("button", { name: "All (4)" }).click();
+    await expect(examRow(page, 1)).toBeVisible();
+  });
+
+  test("I2: highlights the selected scan", async ({ page }) => {
+    test.setTimeout(150_000);
+    await openScanMatch(page, "redesign I2");
+    const background = (n: number) => examRow(page, n).evaluate((row) => getComputedStyle(row).backgroundColor);
+    const unselected = await background(2);
+
+    await examRow(page, 1).getByRole("cell", { name: "#1", exact: true }).click();
+    await expect(examRow(page, 1)).toHaveAttribute("aria-current", "true");
+    expect(await background(1)).not.toBe(unselected);
+
+    // Selecting another scan moves the highlight; only one row is ever highlighted.
+    await examRow(page, 3).getByRole("cell", { name: "#3", exact: true }).click();
+    await expect(examRow(page, 3)).toHaveAttribute("aria-current", "true");
+    await expect(examRow(page, 1)).not.toHaveAttribute("aria-current");
+    await expect(page.locator('tr[aria-current="true"]').filter({ visible: true })).toHaveCount(1);
+  });
+
   test.fixme("D5: shows the scan image, or an error when the image is unavailable", async () => {});
 });
 

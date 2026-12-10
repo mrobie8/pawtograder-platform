@@ -142,7 +142,7 @@ test.describe("Scan & Match progress and refresh (#1262)", () => {
     for (const n of [1, 2]) {
       const row = examRow(page, n);
       await row.getByRole("button", { name: "Confirm" }).click();
-      await expect(row.getByText("confirmed")).toBeVisible();
+      await expect(row.getByText("Validated", { exact: true })).toBeVisible();
     }
 
     // The controls while finalizing are covered by the test above, where that state holds still.
@@ -160,7 +160,7 @@ test.describe("Scan & Match progress and refresh (#1262)", () => {
       )
       .toBe("completed");
     for (const n of [1, 2]) {
-      await expect(examRow(page, n).getByText("created")).toBeVisible({
+      await expect(examRow(page, n).getByText("Created", { exact: true })).toBeVisible({
         timeout: 15_000
       });
     }
@@ -248,7 +248,7 @@ test.describe("Confirming a student the scan does not name (#1265)", () => {
     await expect(examRow(page, 1).getByRole("alert")).toHaveCount(0);
 
     const bobRow = examRow(page, 2);
-    await expect(bobRow.getByText("Scan: “Robert J” · Selected: “Bob Jones” · SIS matched")).toBeVisible();
+    await expect(bobRow.getByText("Scan: “Robert J” · Selected: “Bob Jones”")).toBeVisible();
     await bobRow.getByRole("button", { name: "Confirm" }).click();
     await expect(bobRow.getByRole("alert")).toContainText("The scan says “Robert J”, not “Bob Jones”");
     expect((await scannedRow(batchId, 1)).match_status).toBe("suggested");
@@ -348,8 +348,8 @@ test.describe("Match review after an error (#1270)", () => {
     await expect(page.getByText("Failed", { exact: true }).filter({ visible: true })).toBeVisible();
     await expect(page.getByText("finalize failed after 5 retries").filter({ visible: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Retry processing" })).toBeVisible();
-    await expect(examRow(page, 1).getByText("confirmed")).toBeVisible();
-    await expect(examRow(page, 2).getByText("confirmed")).toBeVisible();
+    await expect(examRow(page, 1).getByText("Validated", { exact: true })).toBeVisible();
+    await expect(examRow(page, 2).getByText("Validated", { exact: true })).toBeVisible();
     // Read-only while errored: finalize messages from the failed run may still be in the queue.
     await expect(examRow(page, 1).locator('input[aria-label="Student for exam #1"]')).toBeDisabled();
     await expect(examRow(page, 1).getByRole("button", { name: "Confirm" })).toBeDisabled();
@@ -364,7 +364,8 @@ test.describe("Match review after an error (#1270)", () => {
         { timeout: 90_000, intervals: [1000, 2000, 3000] }
       )
       .toBe("completed");
-    for (const n of [1, 2]) await expect(examRow(page, n).getByText("created")).toBeVisible({ timeout: 15_000 });
+    for (const n of [1, 2])
+      await expect(examRow(page, n).getByText("Created", { exact: true })).toBeVisible({ timeout: 15_000 });
     expect(loads.n).toBe(0);
   });
 
@@ -578,7 +579,7 @@ test.describe("A Confirm from a screen that is out of date (#1270)", () => {
     await loginAsUser(page, instructor, course);
     await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
     const row = examRow(page, 1);
-    await expect(row.getByText("suggested")).toBeVisible();
+    await expect(row.getByText("Confident", { exact: true })).toBeVisible();
     await expectRosterSelection(page, 1, "Alice Smith");
 
     // A second grader skips it, the way Skip writes: only over the exam as that grader saw it.
@@ -602,17 +603,17 @@ test.describe("A Confirm from a screen that is out of date (#1270)", () => {
     });
     await expect(toast(page, CONFLICT)).toHaveCount(1);
     // The table reloads on its own and shows the Skip.
-    await expect(row.getByText("skipped", { exact: true })).toBeVisible();
+    await expect(row.getByText("Flagged", { exact: true })).toBeVisible();
 
     // Refreshed and seeing the Skip, the grader confirms Alice deliberately.
     await page.reload();
-    await expect(examRow(page, 1).getByText("skipped", { exact: true })).toBeVisible();
+    await expect(examRow(page, 1).getByText("Flagged", { exact: true })).toBeVisible();
     // The reload loads the roster again.
     await expectRosterSelection(page, 1, "Alice Smith");
     const deliberate = page.waitForResponse((r) => isConfirmWrite(r.url(), r.request().method()));
     await examRow(page, 1).getByRole("button", { name: "Confirm" }).click();
     expect(await (await deliberate).json()).toHaveLength(1);
-    await expect(examRow(page, 1).getByText("confirmed", { exact: true })).toBeVisible();
+    await expect(examRow(page, 1).getByText("Validated", { exact: true })).toBeVisible();
     expect(await scannedRow(batchId, 0)).toMatchObject({
       matched_profile_id: alice.private_profile_id,
       match_status: "confirmed"
@@ -628,7 +629,7 @@ test.describe("A Confirm from a screen that is out of date (#1270)", () => {
     await loginAsUser(page, instructor, course);
     await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
     const row = examRow(page, 1);
-    await expect(row.getByText("suggested")).toBeVisible();
+    await expect(row.getByText("Confident", { exact: true })).toBeVisible();
     await expectRosterSelection(page, 1, "Alice Smith");
 
     // The first write reaches the database and commits, but its response is held, so the page has
@@ -665,7 +666,7 @@ test.describe("A Confirm from a screen that is out of date (#1270)", () => {
       [200, 1],
       [200, 1]
     ]);
-    await expect(row.getByText("confirmed", { exact: true })).toBeVisible();
+    await expect(row.getByText("Validated", { exact: true })).toBeVisible();
     expect(await scannedRow(batchId, 0)).toMatchObject({
       matched_profile_id: alice.private_profile_id,
       match_status: "confirmed"
