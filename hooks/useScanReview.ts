@@ -4,10 +4,14 @@ import { toaster } from "@/components/ui/toaster";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 import {
   buildCategorizeContext,
+  countByCategory,
   eligibleForSubmission,
   needsAcknowledgment,
+  toReviewView,
   type CategorizeContext,
   type RosterStudent,
+  type ScanCategory,
+  type ScanReviewView,
   type ScanRow
 } from "@/lib/exam/scanReview";
 import {
@@ -39,14 +43,19 @@ export type PendingAcknowledgment = { id: number; profileId: string; detectedNam
  */
 export type ScanReviewDialog = { kind: "scan"; examIndex: number; url: string | null; error: string | null };
 
+/** Which rows the table shows: one review category, or every row. */
+export type CategoryFilter = ScanCategory | "all";
+
 /** Everything the view can ask for. The view calls these and never talks to Supabase. */
 export type ScanReviewActions = {
   /** Selects a scan, or clears the selection with null. */
   select(id: number | null): void;
-  /** Selects the next scan in exam order; the first one when none is selected. */
+  /** Selects the next shown scan in exam order; the first one when none is selected. */
   selectNext(): void;
-  /** Selects the previous scan in exam order; the last one when none is selected. */
+  /** Selects the previous shown scan in exam order; the last one when none is selected. */
   selectPrev(): void;
+  /** Shows only the scans in one review category, or every scan with "all". */
+  setCategoryFilter(filter: CategoryFilter): void;
   /**
    * Confirms the scan's student. When the scanned name does not name that student, opens the
    * "Confirm anyway" prompt instead; confirming again with what was acknowledged writes it.
@@ -184,6 +193,16 @@ export function useScanReview({
 
   const ctx: CategorizeContext = useMemo(() => buildCategorizeContext(roster), [roster]);
 
+  // What the view shows: every row with its category and without its confidence (SCRUM-5: staff
+  // never see match_confidence), then only the rows in the chosen category.
+  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("all");
+  const reviewRows: ScanReviewView[] = useMemo(() => scans.map((scan) => toReviewView(scan, ctx)), [scans, ctx]);
+  const categoryCounts = useMemo(() => countByCategory(reviewRows), [reviewRows]);
+  const visibleRows = useMemo(
+    () => (categoryFilter === "all" ? reviewRows : reviewRows.filter((row) => row.category === categoryFilter)),
+    [reviewRows, categoryFilter]
+  );
+
   const assignStudent = useCallback(
     async (id: number, profileId: string | null) => {
       const row = scans.find((r) => r.id === id);
@@ -314,26 +333,31 @@ export function useScanReview({
     if (rosterError) void loadRoster();
   }, [load, onBatchChanged, rosterError, loadRoster]);
 
+  // Arrow-key movement walks the rows on screen, so it never lands on one the filter hides.
   const selectNext = useCallback(() => {
     setSelectedScanId((current) => {
-      if (scans.length === 0) return current;
-      const i = scans.findIndex((r) => r.id === current);
-      return i === -1 ? scans[0].id : scans[Math.min(i + 1, scans.length - 1)].id;
+      if (visibleRows.length === 0) return current;
+      const i = visibleRows.findIndex((r) => r.id === current);
+      return i === -1 ? visibleRows[0].id : visibleRows[Math.min(i + 1, visibleRows.length - 1)].id;
     });
-  }, [scans]);
+  }, [visibleRows]);
   const selectPrev = useCallback(() => {
     setSelectedScanId((current) => {
-      if (scans.length === 0) return current;
-      const i = scans.findIndex((r) => r.id === current);
-      return i === -1 ? scans[scans.length - 1].id : scans[Math.max(i - 1, 0)].id;
+      if (visibleRows.length === 0) return current;
+      const i = visibleRows.findIndex((r) => r.id === current);
+      return i === -1 ? visibleRows[visibleRows.length - 1].id : visibleRows[Math.max(i - 1, 0)].id;
     });
-  }, [scans]);
+  }, [visibleRows]);
+  // A scan the filter hides is not selected: nothing on screen is highlighted, and the next action
+  // cannot land on a row the instructor cannot see. This covers a confirmed row leaving a filtered view.
+  const shownSelectedId = visibleRows.some((r) => r.id === selectedScanId) ? selectedScanId : null;
 
   const actions: ScanReviewActions = useMemo(
     () => ({
       select: setSelectedScanId,
       selectNext,
       selectPrev,
+      setCategoryFilter,
       confirm,
       cancelAcknowledgment,
       flag,
@@ -376,6 +400,10 @@ export function useScanReview({
 
   return {
     scans,
+    /** The rows the table shows: the chosen category only, with categories and without confidence. */
+    visibleRows,
+    categoryFilter,
+    categoryCounts,
     roster,
     ctx,
     loaded,
@@ -384,7 +412,8 @@ export function useScanReview({
     busy: { finalize: finalizeBusy },
     pendingAck,
     dialog,
-    selectedScanId,
+    /** The selected scan, or null when none is selected or the filter hides it. */
+    selectedScanId: shownSelectedId,
     unfinalizedCount,
     confirmedCount,
     needStudentCount,

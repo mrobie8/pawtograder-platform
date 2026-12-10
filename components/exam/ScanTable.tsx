@@ -1,14 +1,15 @@
 "use client";
 
 import type { PendingAcknowledgment, ScanReviewActions } from "@/hooks/useScanReview";
-import type { CategorizeContext, RosterStudent, ScanRow as Scan } from "@/lib/exam/scanReview";
-import { Table } from "@chakra-ui/react";
+import type { CategorizeContext, RosterStudent, ScanReviewView } from "@/lib/exam/scanReview";
+import { Table, Text } from "@chakra-ui/react";
 import { useMemo } from "react";
 import { ScanRow, type StudentOption } from "./ScanRow";
 
-/** The Scan & Match review table: one row per scanned exam, in exam order. */
+/** The Scan & Match review table: one row per scanned exam the filter shows, in exam order. */
 export function ScanTable({
-  scans,
+  rows,
+  selectedScanId,
   roster,
   ctx,
   pendingAck,
@@ -16,7 +17,8 @@ export function ScanTable({
   actions,
   confirmButtonRef
 }: {
-  scans: Scan[];
+  rows: ScanReviewView[];
+  selectedScanId: number | null;
   roster: RosterStudent[];
   ctx: CategorizeContext;
   pendingAck: PendingAcknowledgment | null;
@@ -47,24 +49,35 @@ export function ScanTable({
         <Table.Row>
           <Table.ColumnHeader>Exam</Table.ColumnHeader>
           <Table.ColumnHeader>Detected</Table.ColumnHeader>
-          <Table.ColumnHeader>Match</Table.ColumnHeader>
+          <Table.ColumnHeader>Category</Table.ColumnHeader>
           <Table.ColumnHeader>Student</Table.ColumnHeader>
           <Table.ColumnHeader>Actions</Table.ColumnHeader>
         </Table.Row>
       </Table.Header>
       <Table.Body>
-        {scans.map((scan) => (
-          <ScanRow
-            key={scan.id}
-            scan={scan}
-            ctx={ctx}
-            studentOptions={studentOptions}
-            pendingAck={pendingAck?.id === scan.id ? pendingAck : null}
-            matchesFrozen={matchesFrozen}
-            actions={actions}
-            confirmButtonRef={confirmButtonRef}
-          />
-        ))}
+        {rows.length === 0 ? (
+          <Table.Row>
+            <Table.Cell colSpan={5}>
+              <Text fontSize="sm" color="fg.muted">
+                No exams in this category.
+              </Text>
+            </Table.Cell>
+          </Table.Row>
+        ) : (
+          rows.map((scan) => (
+            <ScanRow
+              key={scan.id}
+              scan={scan}
+              selected={scan.id === selectedScanId}
+              ctx={ctx}
+              studentOptions={studentOptions}
+              pendingAck={pendingAck?.id === scan.id ? pendingAck : null}
+              matchesFrozen={matchesFrozen}
+              actions={actions}
+              confirmButtonRef={confirmButtonRef}
+            />
+          ))
+        )}
       </Table.Body>
     </Table.Root>
   );

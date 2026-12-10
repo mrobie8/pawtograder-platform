@@ -7,15 +7,17 @@ import { readFileSync } from "fs";
 import path from "path";
 import { act, renderHook, waitFor } from "@testing-library/react";
 
+// One scan in each of three categories: #1 Needs Attention, #2 Validated, #3 Flagged.
+const mockStatuses = ["unmatched", "confirmed", "skipped"];
 const mockRows = [1, 2, 3].map((id) => ({
   id,
   exam_id: 10,
   exam_index: id - 1,
   detected_name: null,
   detected_sis_id: null,
-  matched_profile_id: null,
-  match_confidence: null,
-  match_status: "unmatched",
+  matched_profile_id: id === 1 ? null : `student-${id}`,
+  match_confidence: id === 1 ? null : 1,
+  match_status: mockStatuses[id - 1],
   submission_id: null,
   finalized_at: null
 }));
@@ -72,6 +74,54 @@ describe("selection", () => {
 
   it("starts from the last scan when moving back with nothing selected", async () => {
     const { result } = await renderLoaded();
+    act(() => result.current.actions.selectPrev());
+    expect(result.current.selectedScanId).toBe(3);
+  });
+});
+
+describe("category filter (I1)", () => {
+  it("shows every scan with its category, and no confidence, until a category is chosen", async () => {
+    const { result } = await renderLoaded();
+    expect(result.current.categoryFilter).toBe("all");
+    expect(result.current.visibleRows.map((r) => [r.id, r.category])).toEqual([
+      [1, "needs_attention"],
+      [2, "validated"],
+      [3, "flagged"]
+    ]);
+    for (const row of result.current.visibleRows) expect(row).not.toHaveProperty("match_confidence");
+    expect(result.current.categoryCounts).toEqual({
+      needs_attention: 1,
+      confident: 0,
+      validated: 1,
+      flagged: 1,
+      created: 0
+    });
+  });
+
+  it("shows only the chosen category, and all of them again with 'all'", async () => {
+    const { result } = await renderLoaded();
+    act(() => result.current.actions.setCategoryFilter("validated"));
+    expect(result.current.visibleRows.map((r) => r.id)).toEqual([2]);
+    act(() => result.current.actions.setCategoryFilter("confident"));
+    expect(result.current.visibleRows).toEqual([]);
+    act(() => result.current.actions.setCategoryFilter("all"));
+    expect(result.current.visibleRows.map((r) => r.id)).toEqual([1, 2, 3]);
+  });
+
+  it("reports no selection while the filter hides the selected scan, and the selection back after", async () => {
+    const { result } = await renderLoaded();
+    act(() => result.current.actions.select(2));
+    act(() => result.current.actions.setCategoryFilter("flagged"));
+    expect(result.current.selectedScanId).toBeNull();
+    act(() => result.current.actions.setCategoryFilter("all"));
+    expect(result.current.selectedScanId).toBe(2);
+  });
+
+  it("moves the selection only through the scans the filter shows", async () => {
+    const { result } = await renderLoaded();
+    act(() => result.current.actions.setCategoryFilter("flagged"));
+    act(() => result.current.actions.selectNext());
+    expect(result.current.selectedScanId).toBe(3);
     act(() => result.current.actions.selectPrev());
     expect(result.current.selectedScanId).toBe(3);
   });

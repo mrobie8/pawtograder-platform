@@ -9,6 +9,7 @@
 import {
   buildCategorizeContext,
   categorize,
+  countByCategory,
   eligibleForSubmission,
   needsAcknowledgment,
   reviewProgress,
@@ -92,6 +93,28 @@ describe("review categories (I1)", () => {
 
   it("puts a scan with a submission in Created, ahead of its confirmed status", () => {
     expect(categorize(scan({ match_status: "confirmed", submission_id: 99 }), ctx)).toBe("created");
+  });
+});
+
+describe("category counts for the filter (I1)", () => {
+  it("counts each category and lists every category, at 0 when it has no scans", () => {
+    const rows = [
+      scan({ id: 1 }),
+      scan({ id: 2, match_confidence: 0.9 }),
+      scan({ id: 3, match_status: "confirmed" }),
+      scan({ id: 4, match_status: "confirmed" })
+    ].map((s) => toReviewView(s, ctx));
+    expect(countByCategory(rows)).toEqual({
+      needs_attention: 1,
+      confident: 1,
+      validated: 2,
+      flagged: 0,
+      created: 0
+    });
+  });
+
+  it("counts nothing in an empty batch", () => {
+    expect(Object.values(countByCategory([]))).toEqual([0, 0, 0, 0, 0]);
   });
 });
 

@@ -40,6 +40,15 @@ export type RosterStudent = {
  */
 export type ScanCategory = "needs_attention" | "confident" | "validated" | "flagged" | "created";
 
+/** Every category, in the order the review screen lists them: what needs work first. */
+export const SCAN_CATEGORIES: readonly ScanCategory[] = [
+  "needs_attention",
+  "confident",
+  "validated",
+  "flagged",
+  "created"
+];
+
 /** What categorize needs to know about the roster. Build it once per roster load. */
 export type CategorizeContext = {
   /** The roster name of a student, or null when the student is not on the roster. */
@@ -84,7 +93,10 @@ function decidedCategory(scan: ScanRow): "created" | "validated" | "flagged" | n
  * off the paper is not the student's roster name, or two roster students share that name, so the
  * name says nothing about which of them wrote the exam.
  */
-export function needsAcknowledgment(scan: ScanRow, ctx: CategorizeContext): boolean {
+export function needsAcknowledgment(
+  scan: Pick<ScanRow, "detected_name" | "matched_profile_id">,
+  ctx: CategorizeContext
+): boolean {
   const student = ctx.rosterName(scan.matched_profile_id);
   return !namesEquivalent(scan.detected_name, student) || ctx.nameIsShared(student);
 }
@@ -127,4 +139,11 @@ export type ScanReviewView = Omit<ScanRow, "match_confidence"> & { category: Sca
 export function toReviewView(scan: ScanRow, ctx: CategorizeContext): ScanReviewView {
   const { match_confidence: _confidence, ...shown } = scan;
   return { ...shown, category: categorize(scan, ctx) };
+}
+
+/** How many rows are in each category. Every category is present, with 0 when it has no rows. */
+export function countByCategory(rows: readonly { category: ScanCategory }[]): Record<ScanCategory, number> {
+  const counts = Object.fromEntries(SCAN_CATEGORIES.map((c) => [c, 0])) as Record<ScanCategory, number>;
+  for (const row of rows) counts[row.category]++;
+  return counts;
 }

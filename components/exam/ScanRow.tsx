@@ -2,9 +2,10 @@
 
 import type { PendingAcknowledgment, ScanReviewActions } from "@/hooks/useScanReview";
 import { namesEquivalent } from "@/lib/exam/nameAgreement";
-import { needsAcknowledgment, type CategorizeContext, type ScanRow as Scan } from "@/lib/exam/scanReview";
-import { Badge, Box, Button, HStack, Table, Text } from "@chakra-ui/react";
+import { needsAcknowledgment, type CategorizeContext, type ScanReviewView } from "@/lib/exam/scanReview";
+import { Box, Button, HStack, Table, Text } from "@chakra-ui/react";
 import { createFilter, Select } from "chakra-react-select";
+import { ScanCategoryBadge } from "./ScanCategoryBadge";
 
 export type StudentOption = { value: string; label: string };
 // Search the option's label, not its value. react-select's default also searches the value, which
@@ -12,9 +13,14 @@ export type StudentOption = { value: string; label: string };
 // the name, plus the email for students who share a name, so those rows also match on the email.
 const filterByName = createFilter<StudentOption>({ stringify: (option) => option.label });
 
-/** One scanned exam in the review table: what was read, its match, the student picker and its actions. */
+/**
+ * One scanned exam in the review table: what was read, its review category, the student picker and
+ * its actions. Clicking the row selects it. It takes the review view of the row, which has no
+ * match_confidence, so the confidence can't be shown here (SCRUM-5).
+ */
 export function ScanRow({
   scan: r,
+  selected,
   ctx,
   studentOptions,
   pendingAck,
@@ -22,7 +28,8 @@ export function ScanRow({
   actions,
   confirmButtonRef
 }: {
-  scan: Scan;
+  scan: ScanReviewView;
+  selected: boolean;
   ctx: CategorizeContext;
   studentOptions: StudentOption[];
   /** The open "Confirm anyway" prompt when it is on this row, otherwise null. */
@@ -33,9 +40,18 @@ export function ScanRow({
   confirmButtonRef: (id: number, el: HTMLButtonElement | null) => void;
 }) {
   const { rosterName } = ctx;
-  const locked = !!r.submission_id || matchesFrozen;
+  const locked = r.category === "created" || matchesFrozen;
   return (
-    <Table.Row>
+    <Table.Row
+      onClick={() => actions.select(r.id)}
+      aria-current={selected ? "true" : undefined}
+      data-selected={selected ? "" : undefined}
+      cursor="pointer"
+      bg={selected ? "blue.subtle" : undefined}
+      _hover={selected ? undefined : { bg: "bg.muted" }}
+      // A bar on the left edge, so the selection doesn't rely on the background color alone.
+      boxShadow={selected ? "inset 4px 0 0 0 var(--chakra-colors-blue-solid)" : undefined}
+    >
       <Table.Cell>#{r.exam_index + 1}</Table.Cell>
       <Table.Cell>
         <Text fontSize="xs">{r.detected_name ?? "—"}</Text>
@@ -47,29 +63,18 @@ export function ScanRow({
         </Button>
       </Table.Cell>
       <Table.Cell>
-        {r.submission_id ? (
-          <Badge colorPalette="blue">created</Badge>
-        ) : r.match_status === "confirmed" ? (
-          <Badge colorPalette="green">confirmed</Badge>
-        ) : r.match_status === "suggested" ? (
-          <Badge colorPalette="yellow">
-            suggested{r.match_confidence != null ? ` (${Math.round(r.match_confidence * 100)}%)` : ""}
-          </Badge>
-        ) : r.match_status === "skipped" ? (
-          <Badge>skipped</Badge>
-        ) : (
-          <Badge colorPalette="orange">Needs a student</Badge>
-        )}
+        <ScanCategoryBadge category={r.category} />
         {r.matched_profile_id && needsAcknowledgment(r, ctx) && (
           <Text fontSize="xs" color="fg.warning" mt={1}>
             Scan: {r.detected_name ? `“${r.detected_name}”` : "no name read"} · Selected: “
             {rosterName(r.matched_profile_id) ?? "unknown"}”
-            {r.match_status === "suggested" && [0.9, 0.5].includes(r.match_confidence ?? -1) ? " · SIS matched" : ""}
           </Text>
         )}
       </Table.Cell>
       <Table.Cell>
-        <Box width="220px">
+        {/* A click in the picker, or on an option in its menu (a portal, whose events still bubble
+            through React), stays in the picker and doesn't also select the row. */}
+        <Box width="220px" onClick={(e) => e.stopPropagation()}>
           <Select<StudentOption, false>
             size="sm"
             aria-label={`Student for exam #${r.exam_index + 1}`}
