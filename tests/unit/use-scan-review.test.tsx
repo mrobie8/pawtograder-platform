@@ -26,8 +26,9 @@ function mockChain(table: string) {
   const chain: Record<string, unknown> = {};
   for (const method of ["select", "eq", "in", "is", "order", "update", "limit", "maybeSingle"])
     chain[method] = () => chain;
+  // A fresh copy per request, as Supabase returns: the hook must see a change to mockRows on reload.
   chain.then = (resolve: (r: unknown) => unknown) =>
-    resolve({ data: table === "user_roles" ? [] : mockRows, error: null });
+    resolve({ data: table === "user_roles" ? [] : mockRows.map((row) => ({ ...row })), error: null });
   return chain;
 }
 
@@ -124,6 +125,31 @@ describe("category filter (I1)", () => {
     expect(result.current.selectedScanId).toBe(3);
     act(() => result.current.actions.selectPrev());
     expect(result.current.selectedScanId).toBe(3);
+  });
+});
+
+describe("review progress (I3, I7)", () => {
+  it("counts the Validated and Flagged scans out of the batch", async () => {
+    const { result } = await renderLoaded();
+    expect(result.current.progress).toEqual({ reviewed: 2, total: 3 });
+  });
+
+  it("counts the whole batch, whatever the filter shows", async () => {
+    const { result } = await renderLoaded();
+    act(() => result.current.actions.setCategoryFilter("needs_attention"));
+    expect(result.current.progress).toEqual({ reviewed: 2, total: 3 });
+  });
+
+  it("goes up when the reloaded rows show another decision", async () => {
+    const { result } = await renderLoaded();
+    const before = mockRows[0].match_status;
+    mockRows[0].match_status = "confirmed";
+    try {
+      act(() => result.current.actions.refresh());
+      await waitFor(() => expect(result.current.progress).toEqual({ reviewed: 3, total: 3 }));
+    } finally {
+      mockRows[0].match_status = before;
+    }
   });
 });
 

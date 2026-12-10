@@ -128,7 +128,33 @@ test.describe("Scan & Match redesign: review actions", () => {
   test.fixme("F9: cancelling the warning changes no assignments", async () => {});
   test.fixme("F10: flagging a scan moves it to Flagged and excludes it from submission creation", async () => {});
   test.fixme("D2: confirm, change, and flag decisions persist after a page refresh", async () => {});
-  test.fixme("I7: the progress counter reflects reviewed scans out of the total", async () => {});
+  test("I7, I3: confirming and flagging update the category and the counter, which survives a refresh", async ({
+    page
+  }) => {
+    test.setTimeout(150_000);
+    // Alice and Bob are Confident and the unknown sheet needs attention: nothing reviewed yet.
+    const { course, instructor, assignment, batchId } = await seedUploadedBatch("redesign I7");
+    await processToReview(batchId);
+    await loginAsUser(page, instructor, course);
+    await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
+    const counter = page.getByRole("status").filter({ hasText: "reviewed" }).filter({ visible: true });
+    await expect(counter).toContainText("0 of 3 reviewed");
+    await expect(examRow(page, 1).getByText("Confident", { exact: true })).toBeVisible({ timeout: 15_000 });
+
+    await examRow(page, 1).getByRole("button", { name: "Confirm" }).click();
+    await expect(examRow(page, 1).getByText("Validated", { exact: true })).toBeVisible();
+    await expect(counter).toContainText("1 of 3 reviewed");
+
+    await examRow(page, 3).getByRole("button", { name: "Skip" }).click();
+    await expect(examRow(page, 3).getByText("Flagged", { exact: true })).toBeVisible();
+    await expect(counter).toContainText("2 of 3 reviewed");
+
+    // D2: the decisions are stored, so the count is the same after a reload.
+    await page.reload();
+    await expect(counter).toContainText("2 of 3 reviewed");
+    await expect(examRow(page, 1).getByText("Validated", { exact: true })).toBeVisible();
+    await expect(examRow(page, 3).getByText("Flagged", { exact: true })).toBeVisible();
+  });
 });
 
 test.describe("Scan & Match redesign: bulk confirmation", () => {
