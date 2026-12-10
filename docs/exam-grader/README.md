@@ -4,7 +4,7 @@ This is our team's final interface project. It redesigns the Scan & Match screen
 
 **Team:** Liam Gilbert, Hairui Li, Maya Robie, Vy Truong, Zhile Wang
 
-**Report:** [FINALSPECS.md](FINALSPECS.md) (requirements, states S0 to S8, architecture, and the client's revision notes)
+**Report:** _add the PDF report link here_
 
 ## Project description
 
