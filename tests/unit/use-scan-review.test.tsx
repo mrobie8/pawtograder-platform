@@ -153,11 +153,21 @@ describe("review progress (I3, I7)", () => {
   });
 });
 
+describe("Confirm all (SCRUM-17)", () => {
+  it("opens nothing and writes nothing when no scan is Confident", async () => {
+    const { result } = await renderLoaded();
+    expect(result.current.confidentCount).toBe(0);
+    act(() => result.current.actions.openSpotCheck());
+    expect(result.current.dialog).toBeNull();
+    await act(() => result.current.actions.confirmAllConfident());
+    expect(result.current.busy.confirmAll).toBe(false);
+  });
+});
+
 describe("actions built in other tickets", () => {
   it("fail loudly instead of doing nothing until they are built", async () => {
     const { result } = await renderLoaded();
     await expect(result.current.actions.unflag(1)).rejects.toThrow("SCRUM-15");
-    await expect(result.current.actions.confirmAllConfident()).rejects.toThrow("SCRUM-17");
     expect(() => result.current.actions.openSummary()).toThrow("SCRUM-18");
   });
 });

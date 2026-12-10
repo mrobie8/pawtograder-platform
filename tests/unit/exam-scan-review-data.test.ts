@@ -5,6 +5,7 @@
  */
 import type { ScanRow } from "@/lib/exam/scanReview";
 import {
+  confirmConfidentScans,
   confirmMatch,
   enqueueFinalize,
   findScanPage,
@@ -28,7 +29,7 @@ function fakeClient(results: Record<string, Result>, rpcResult: Result = { data:
       const ops: Op[] = [];
       queries.push({ table, ops });
       const chain: Record<string, unknown> = {};
-      for (const method of ["select", "eq", "in", "is", "order", "update", "limit", "maybeSingle"])
+      for (const method of ["select", "eq", "in", "is", "or", "order", "update", "limit", "maybeSingle"])
         chain[method] = (...args: unknown[]) => {
           ops.push([method, ...args]);
           return chain;
@@ -197,6 +198,43 @@ describe("guarded writes (D2)", () => {
   ])("%s returns the error message when the write fails", async (_name, write) => {
     const { client } = fakeClient({ exam_scanned_submissions: { error: { message: "frozen" } } });
     expect(await write(client)).toEqual({ applied: false, error: "frozen" });
+  });
+});
+
+describe("Confirm all: one guarded bulk update (SCRUM-17)", () => {
+  const rows = [
+    { ...row({ id: 1 }), matched_profile_id: "ada" },
+    { ...row({ id: 2, exam_index: 1 }), matched_profile_id: "bob" }
+  ];
+
+  it("confirms every spot-checked row in a single update, only as each was shown", async () => {
+    const { client, queries } = fakeClient({ exam_scanned_submissions: { data: [{ id: 1 }, { id: 2 }] } });
+    expect(await confirmConfidentScans(client, rows)).toEqual({ confirmed: 2, error: null });
+    expect(queries).toHaveLength(1);
+    expect(queries[0].ops).toEqual([
+      ["update", { match_status: "confirmed" }],
+      ["in", "id", [1, 2]],
+      ["eq", "match_status", "suggested"],
+      ["eq", "match_confidence", 1],
+      ["or", "and(id.eq.1,matched_profile_id.eq.ada),and(id.eq.2,matched_profile_id.eq.bob)"],
+      ["select", "id"]
+    ]);
+  });
+
+  it("reports how many rows it confirmed when some changed after the spot-check opened", async () => {
+    const { client } = fakeClient({ exam_scanned_submissions: { data: [{ id: 2 }] } });
+    expect(await confirmConfidentScans(client, rows)).toEqual({ confirmed: 1, error: null });
+  });
+
+  it("sends nothing when there is nothing to confirm", async () => {
+    const { client, queries } = fakeClient({});
+    expect(await confirmConfidentScans(client, [])).toEqual({ confirmed: 0, error: null });
+    expect(queries).toHaveLength(0);
+  });
+
+  it("returns the error message when the update fails", async () => {
+    const { client } = fakeClient({ exam_scanned_submissions: { error: { message: "batch is finalizing" } } });
+    expect(await confirmConfidentScans(client, rows)).toEqual({ confirmed: 0, error: "batch is finalizing" });
   });
 });
 

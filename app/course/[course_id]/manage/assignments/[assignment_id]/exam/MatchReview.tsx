@@ -2,6 +2,7 @@
 
 import { ScanCategoryFilter } from "@/components/exam/ScanCategoryFilter";
 import { ScanTable } from "@/components/exam/ScanTable";
+import { SpotCheckDialog } from "@/components/exam/SpotCheckDialog";
 import {
   DialogBody,
   DialogCloseTrigger,
@@ -42,6 +43,7 @@ export default function MatchReview({
     categoryFilter,
     categoryCounts,
     progress,
+    confidentCount,
     selectedScanId,
     roster,
     ctx,
@@ -59,6 +61,8 @@ export default function MatchReview({
     actions
   } = useScanReview({ batchId, classId, batchStatus, onBatchChanged, onAcknowledgmentClosed: focusConfirm });
 
+  const scanDialog = dialog?.kind === "scan" ? dialog : null;
+
   // An errored batch that never got as far as matching has nothing to review.
   if (batchStatus === "error" && loaded && scans.length === 0) return null;
 
@@ -66,15 +70,26 @@ export default function MatchReview({
     <VStack align="stretch" gap={3}>
       <HStack justify="space-between">
         <Heading size="sm">Review matches ({scans.length} exams)</Heading>
-        <Button
-          size="sm"
-          colorPalette="green"
-          onClick={actions.finalize}
-          loading={busy.finalize}
-          disabled={!canFinalize}
-        >
-          Create {unfinalizedCount} submission(s)
-        </Button>
+        <HStack gap={2}>
+          {/* Opens the spot-check; nothing is written until its Yes (F11). */}
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={actions.openSpotCheck}
+            disabled={confidentCount === 0 || matchesFrozen || busy.confirmAll}
+          >
+            Confirm all ({confidentCount})
+          </Button>
+          <Button
+            size="sm"
+            colorPalette="green"
+            onClick={actions.finalize}
+            loading={busy.finalize}
+            disabled={!canFinalize}
+          >
+            Create {unfinalizedCount} submission(s)
+          </Button>
+        </HStack>
       </HStack>
       {/* Always mounted, so screen readers announce the first progress text, not only changes. The
           counter waits for the first load, so it never says "0 of 0" for a batch that has exams. */}
@@ -133,7 +148,7 @@ export default function MatchReview({
         </Button>
       </Flex>
       <DialogRoot
-        open={dialog !== null}
+        open={scanDialog !== null}
         onOpenChange={(d) => {
           if (!d.open) actions.closeDialog();
         }}
@@ -141,18 +156,18 @@ export default function MatchReview({
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Scan of exam #{(dialog?.examIndex ?? 0) + 1}</DialogTitle>
+            <DialogTitle>Scan of exam #{(scanDialog?.examIndex ?? 0) + 1}</DialogTitle>
           </DialogHeader>
           <DialogCloseTrigger />
           <DialogBody pb={4}>
-            {dialog?.error ? (
+            {scanDialog?.error ? (
               <Text color="fg.error" fontSize="sm">
-                Couldn&apos;t load the scan: {dialog.error}
+                Couldn&apos;t load the scan: {scanDialog.error}
               </Text>
-            ) : dialog?.url ? (
+            ) : scanDialog?.url ? (
               <Image
-                src={dialog.url}
-                alt={`Scanned page of exam #${dialog.examIndex + 1}`}
+                src={scanDialog.url}
+                alt={`Scanned page of exam #${scanDialog.examIndex + 1}`}
                 maxW="100%"
                 onError={actions.scanImageFailed}
               />
@@ -162,6 +177,13 @@ export default function MatchReview({
           </DialogBody>
         </DialogContent>
       </DialogRoot>
+      <SpotCheckDialog
+        rows={dialog?.kind === "spotCheck" ? dialog.rows : null}
+        error={dialog?.kind === "spotCheck" ? dialog.error : null}
+        busy={busy.confirmAll}
+        onConfirm={() => void actions.confirmAllConfident()}
+        onCancel={actions.closeDialog}
+      />
     </VStack>
   );
 }
