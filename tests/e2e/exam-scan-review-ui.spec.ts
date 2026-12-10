@@ -121,7 +121,8 @@ test.describe("Scan & Match progress and refresh (#1262)", () => {
     await expect(page.getByRole("status").filter({ hasText: "Creating submissions" })).toContainText("0 of 2");
     await expect(page.getByRole("button", { name: /Create \d+ submission/ })).toBeDisabled();
     for (const button of await page.getByRole("button", { name: "Confirm" }).all()) await expect(button).toBeDisabled();
-    for (const button of await page.getByRole("button", { name: "Skip" }).all()) await expect(button).toBeDisabled();
+    for (const button of await page.getByRole("button", { name: /^(Flag|Unflag)$/ }).all())
+      await expect(button).toBeDisabled();
     // One picker per scanned exam, all disabled; counted, so the check cannot pass on an empty list.
     // Looked up inside the visible rows: a disabled picker's input has no size and no role.
     const pickers = page.locator("tr").filter({ visible: true }).locator('input[aria-label^="Student for exam #"]');
@@ -147,6 +148,7 @@ test.describe("Scan & Match progress and refresh (#1262)", () => {
 
     // The controls while finalizing are covered by the test above, where that state holds still.
     await page.getByRole("button", { name: "Create 2 submission(s)" }).click();
+    await page.getByRole("button", { name: "Finalize 2 submission(s)" }).click();
 
     // Drive the worker from here; the page only polls. Rows first: "created" exists before this fix
     // too, so this checks the refresh, not new wording.
@@ -355,6 +357,7 @@ test.describe("Match review after an error (#1270)", () => {
     await expect(examRow(page, 1).getByRole("button", { name: "Confirm" })).toBeDisabled();
 
     await page.getByRole("button", { name: "Create 2 submission(s)" }).click();
+    await page.getByRole("button", { name: "Finalize 2 submission(s)" }).click();
     await expect
       .poll(
         async () => {
@@ -409,6 +412,7 @@ test.describe("Match review after an error (#1270)", () => {
     // so it still offers Create.
     expect((await supabase.from("exam_scan_batches").update({ status: "ocr" }).eq("id", batchId)).error).toBeNull();
     await create.click();
+    await page.getByRole("button", { name: "Finalize 1 submission(s)" }).click();
 
     // Accepting it moved the batch to finalizing, so Retry's match job did nothing and the batch
     // completed with Bob still undecided, where no one could match him any more.

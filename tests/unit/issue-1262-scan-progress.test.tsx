@@ -130,6 +130,7 @@ test("Create submissions reloads the rows and asks the page to reload the batch"
   const create = await screen.findByRole("button", { name: "Create 1 submission(s)" });
   const before = count("exam_scanned_submissions");
   fireEvent.click(create);
+  fireEvent.click(await screen.findByRole("button", { name: "Finalize 1 submission(s)" }));
   await waitFor(() => expect(onBatchChanged).toHaveBeenCalledTimes(1));
   expect(mockRpc).toHaveBeenCalledWith("enqueue_exam_finalize", { p_batch_id: 5 });
   expect(count("exam_scanned_submissions")).toBe(before + 1);
@@ -141,7 +142,7 @@ test("while finalizing, nothing can be changed and rows are followed until the b
   const { rerender } = render(wrap(<MatchReview {...props} batchStatus="finalizing" />));
   expect(await screen.findByText("Creating submissions: 1 of 2")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Create 1 submission(s)" })).toBeDisabled();
-  for (const b of screen.getAllByRole("button", { name: /^(Confirm|Skip)$/ })) expect(b).toBeDisabled();
+  for (const b of screen.getAllByRole("button", { name: /^(Confirm|Flag|Unflag)$/ })) expect(b).toBeDisabled();
   // One student picker per row, all disabled (found by label: a disabled picker is not exposed by role).
   const pickers = screen.getAllByLabelText(/^Student for exam #/);
   expect(pickers).toHaveLength(2);
@@ -190,9 +191,11 @@ test("Create stays disabled until the page has reloaded the batch", async () => 
   render(wrap(<MatchReview batchId={5} classId={7} batchStatus="review" onBatchChanged={onBatchChanged} />));
   const create = await screen.findByRole("button", { name: "Create 1 submission(s)" });
   fireEvent.click(create);
+  const finalize = await screen.findByRole("button", { name: "Finalize 1 submission(s)" });
+  fireEvent.click(finalize);
   await waitFor(() => expect(onBatchChanged).toHaveBeenCalledTimes(1));
-  expect(create).toBeDisabled();
-  fireEvent.click(create);
+  expect(finalize).toBeDisabled();
+  fireEvent.click(finalize);
   expect(mockRpc).toHaveBeenCalledTimes(1);
   await act(async () => finishBatchReload());
 });
@@ -230,13 +233,17 @@ test("Create stays disabled when the page's batch reload fails, until the batch 
   const { rerender } = render(wrap(<MatchReview {...props} batchStatus="review" />));
   const create = await screen.findByRole("button", { name: "Create 1 submission(s)" });
   fireEvent.click(create);
+  const finalize = await screen.findByRole("button", { name: "Finalize 1 submission(s)" });
+  fireEvent.click(finalize);
   await waitFor(() => expect(props.onBatchChanged).toHaveBeenCalledTimes(1));
-  await waitFor(() => expect(create).toBeDisabled());
-  fireEvent.click(create);
+  await waitFor(() => expect(finalize).toBeDisabled());
+  fireEvent.click(finalize);
   expect(mockRpc).toHaveBeenCalledTimes(1);
-  // Once the page sees the batch move on (and, after an error and Retry, come back), Create returns.
+  // Once the page sees the batch move on (and, after an error and Retry, come back), Finalize and Create return.
   rerender(wrap(<MatchReview {...props} batchStatus="error" />));
   rerender(wrap(<MatchReview {...props} batchStatus="review" />));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Finalize 1 submission(s)" })).not.toBeDisabled());
+  fireEvent.click(screen.getByRole("button", { name: "Back to review" }));
   await waitFor(() => expect(screen.getByRole("button", { name: "Create 1 submission(s)" })).not.toBeDisabled());
 });
 
@@ -301,10 +308,12 @@ describe("recovery after a failed load", () => {
     mockRpc.mockResolvedValue({ data: 1, error: null });
     render(wrap(<ExamScansPage />));
     const create = await screen.findByRole("button", { name: "Create 1 submission(s)" });
+    fireEvent.click(create);
+    const finalize = await screen.findByRole("button", { name: "Finalize 1 submission(s)" });
 
     // The RPC commits 'finalizing', but the page's reload after it fails.
     mockResults.exam_scan_batches = () => ({ data: null, error: { message: "network down" } });
-    fireEvent.click(create);
+    fireEvent.click(finalize);
     expect(await screen.findByText(/Couldn.t refresh the batches \(network down\)/)).toBeInTheDocument();
     expect(mockRpc).toHaveBeenCalledTimes(1);
 

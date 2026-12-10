@@ -135,7 +135,7 @@ test("a skipped exam can be confirmed, but only while it is still skipped", asyn
   // sees the Skip can still confirm deliberately. Equivalent names, so one click writes.
   mockRows = [row(1, { matched_profile_id: "p3", match_status: "skipped", detected_name: "Alpha Tester" })];
   review();
-  await screen.findByText("skipped");
+  await screen.findByText("Flagged");
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Confirm" })));
   await waitFor(() => expect(mockWrites).toHaveLength(1));
   expect(mockWrites[0]).toEqual(
@@ -174,7 +174,7 @@ test("picking a student and skipping apply only to the exam as shown, and a miss
     })
   );
 
-  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Skip" })));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Flag" })));
   await waitFor(() => expect(mockWrites).toHaveLength(2));
   expect(mockWrites[1]).toEqual(
     expect.arrayContaining([

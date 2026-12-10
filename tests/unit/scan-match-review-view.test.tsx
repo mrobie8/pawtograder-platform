@@ -226,7 +226,7 @@ describe("Created scans are locked", () => {
     await renderReview();
     const row = examRow(8);
     expect(within(row).getByRole("button", { name: "Confirm" })).toBeDisabled();
-    expect(within(row).getByRole("button", { name: "Skip" })).toBeDisabled();
+    expect(within(row).getByRole("button", { name: "Flag" })).toBeDisabled();
     expect(within(row).getByLabelText("Student for exam #8")).toBeDisabled();
   });
 
