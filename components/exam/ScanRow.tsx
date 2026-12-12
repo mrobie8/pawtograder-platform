@@ -3,16 +3,11 @@
 import type { PendingAcknowledgment, RowAction, ScanReviewActions } from "@/hooks/useScanReview";
 import { namesEquivalent } from "@/lib/exam/nameAgreement";
 import { needsAcknowledgment, type CategorizeContext, type ScanReviewView } from "@/lib/exam/scanReview";
+import type { StudentOption } from "@/lib/exam/rosterSearch";
 import { Box, Button, HStack, Table, Text } from "@chakra-ui/react";
-import { createFilter, Select } from "chakra-react-select";
+import { RosterPicker } from "./RosterPicker";
 import { ScanPreview } from "./ScanPreview";
 import { ScanCategoryBadge } from "./ScanCategoryBadge";
-
-export type StudentOption = { value: string; label: string };
-// Search the option's label, not its value. react-select's default also searches the value, which
-// here is the profile UUID, so "ed" would match every student whose id contains "ed". The label is
-// the name, plus the email for students who share a name, so those rows also match on the email.
-const filterByName = createFilter<StudentOption>({ stringify: (option) => option.label });
 
 /**
  * One scanned exam in the review table: what was read, its review category, the student picker and
@@ -87,29 +82,15 @@ export function ScanRow({
       <Table.Cell>
         {/* A click in the picker, or on an option in its menu (a portal, whose events still bubble
             through React), stays in the picker and doesn't also select the row. */}
-        <Box width="220px" onClick={(e) => e.stopPropagation()}>
-          <Select<StudentOption, false>
-            size="sm"
-            aria-label={`Student for exam #${r.exam_index + 1}`}
-            placeholder="Search students…"
-            isClearable
-            isDisabled={locked || !canPickStudent}
-            isLoading={rowAction === "assign" || rosterLoading}
+        <Box onClick={(e) => e.stopPropagation()}>
+          {/* The picker ignores a re-choice of the same student, which would un-confirm the row. */}
+          <RosterPicker
+            ariaLabel={`Student for exam #${r.exam_index + 1}`}
             options={studentOptions}
-            filterOption={filterByName}
-            value={
-              studentOptions.find((o) => o.value === r.matched_profile_id) ??
-              // Matched to someone not (or not yet) in the roster list: say so, don't look empty.
-              (r.matched_profile_id ? { value: r.matched_profile_id, label: "Student not on the roster" } : null)
-            }
-            // Re-choosing the same student would un-confirm the row; ignore it.
-            onChange={(opt) => {
-              if ((opt?.value ?? null) !== r.matched_profile_id) void actions.assignStudent(r.id, opt?.value ?? null);
-            }}
-            // The table cell clips the menu; render it on the page instead.
-            menuPortalTarget={typeof document === "undefined" ? undefined : document.body}
-            chakraStyles={{ menuList: (base) => ({ ...base, maxHeight: "240px" }) }}
-            styles={{ menuPortal: (base) => ({ ...base, zIndex: 2000 }) }}
+            value={r.matched_profile_id}
+            disabled={locked || !canPickStudent}
+            loading={rowAction === "assign" || rosterLoading}
+            onChange={(profileId) => void actions.assignStudent(r.id, profileId)}
           />
         </Box>
       </Table.Cell>
