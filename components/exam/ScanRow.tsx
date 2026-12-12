@@ -82,7 +82,7 @@ export function ScanRow({
       <Table.Cell>
         {/* A click in the picker, or on an option in its menu (a portal, whose events still bubble
             through React), stays in the picker and doesn't also select the row. */}
-        <Box onClick={(e) => e.stopPropagation()}>
+        <Box data-scan-picker={r.id} onClick={(e) => e.stopPropagation()}>
           {/* The picker ignores a re-choice of the same student, which would un-confirm the row. */}
           <RosterPicker
             ariaLabel={`Student for exam #${r.exam_index + 1}`}

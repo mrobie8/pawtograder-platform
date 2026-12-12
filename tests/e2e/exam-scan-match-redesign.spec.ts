@@ -714,8 +714,45 @@ test.describe("Scan & Match redesign: summary and finalization", () => {
 });
 
 test.describe("Scan & Match redesign: keyboard and feedback", () => {
-  test.fixme("F16: shortcuts confirm (Enter), flag (F), open roster (R), and close (Esc)", async () => {});
-  test.fixme("I5: arrow keys move the selected scan", async () => {});
+  test("I5: arrow keys move the selected scan", async ({ page }) => {
+    test.setTimeout(150_000);
+    await openWithCarol(page, "redesign I5");
+    await examRow(page, 1).getByRole("cell", { name: "#1", exact: true }).click();
+    await expect(examRow(page, 1)).toHaveAttribute("aria-current", "true");
+    await page.keyboard.press("ArrowDown");
+    await expect(examRow(page, 2)).toHaveAttribute("aria-current", "true");
+    await page.keyboard.press("ArrowUp");
+    await expect(examRow(page, 1)).toHaveAttribute("aria-current", "true");
+  });
+  test("F16: Enter confirms, F flags, R opens the roster, Esc closes it", async ({ page }) => {
+    test.setTimeout(150_000);
+    await openWithCarol(page, "redesign F16");
+    // #1 is Confident: Enter confirms it.
+    await examRow(page, 1).getByRole("cell", { name: "#1", exact: true }).click();
+    await page.keyboard.press("Enter");
+    await expect(examRow(page, 1).getByText("Validated", { exact: true })).toBeVisible();
+    // #3 is Needs Attention: F flags it, F again unflags it.
+    await examRow(page, 3).getByRole("cell", { name: "#3", exact: true }).click();
+    await page.keyboard.press("f");
+    await expect(examRow(page, 3).getByText("Flagged", { exact: true })).toBeVisible();
+    await page.keyboard.press("f");
+    await expect(examRow(page, 3).getByText("Needs attention", { exact: false })).toBeVisible();
+    // R opens the roster with the search box focused; Esc closes it.
+    await page.keyboard.press("r");
+    await expect(page.getByLabel("Search students")).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(page.getByLabel("Search students")).toBeHidden();
+  });
+  test("F16: typing in the roster search does not trigger shortcuts", async ({ page }) => {
+    test.setTimeout(150_000);
+    await openWithCarol(page, "redesign F16 typing");
+    await examRow(page, 3).getByRole("cell", { name: "#3", exact: true }).click();
+    const search = await openPicker(page, 3);
+    // "f" and "r" are shortcuts; typed into the search they are just letters.
+    await page.keyboard.type("fr");
+    await expect(search).toHaveValue("fr");
+    await expect(examRow(page, 3).getByText("Flagged", { exact: true })).toHaveCount(0);
+  });
   test.fixme("I4: unavailable actions are disabled", async () => {});
   test.fixme("I6: each dialog has visible confirm and cancel controls, and Esc cancels", async () => {});
   test("I8: opening roster search focuses the search field", async ({ page }) => {

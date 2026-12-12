@@ -8,6 +8,7 @@ import { ScanTable } from "@/components/exam/ScanTable";
 import { SpotCheckDialog } from "@/components/exam/SpotCheckDialog";
 import { ScanPreviewDialog } from "@/components/exam/ScanPreview";
 import { useScanReview } from "@/hooks/useScanReview";
+import { useScanReviewShortcuts } from "@/hooks/useScanReviewShortcuts";
 import { Button, Flex, Heading, HStack, Spinner, Text, VStack } from "@chakra-ui/react";
 import { useCallback, useRef } from "react";
 
@@ -65,6 +66,22 @@ export default function MatchReview({
     canFinalize,
     actions
   } = useScanReview({ batchId, classId, batchStatus, onBatchChanged, onAcknowledgmentClosed: focusConfirm });
+
+  const selectedRow = visibleRows.find((r) => r.id === selectedScanId);
+  useScanReviewShortcuts({
+    state: {
+      dialogOpen: dialog !== null,
+      ackOpen: pendingAck !== null,
+      summaryOpen,
+      selected: selectedRow ? { category: selectedRow.category, hasStudent: !!selectedRow.matched_profile_id } : null,
+      editsBlocked: editsBlocked || busy.confirmAll || busy.finalize,
+      canPickStudent,
+      rowBusy: selectedRow ? !!busy.rows[selectedRow.id] : false
+    },
+    selectedId: selectedRow?.id ?? null,
+    selectedFlagged: selectedRow?.category === "flagged",
+    actions
+  });
 
   const scanDialog = dialog?.kind === "scan" ? dialog : null;
   const finalizeDialog = dialog?.kind === "finalize" ? dialog : null;
