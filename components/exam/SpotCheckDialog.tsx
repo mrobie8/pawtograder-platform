@@ -14,6 +14,7 @@ export function SpotCheckDialog({
   rows,
   error,
   busy,
+  confirmDisabled,
   onConfirm,
   onCancel
 }: {
@@ -21,6 +22,7 @@ export function SpotCheckDialog({
   rows: SpotCheckRow[] | null;
   error: string | null;
   busy: boolean;
+  confirmDisabled: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -76,7 +78,14 @@ export function SpotCheckDialog({
           <Button variant="outline" onClick={onCancel} disabled={busy}>
             No
           </Button>
-          <Button ref={yesButton} colorPalette="green" onClick={onConfirm} loading={busy} disabled={busy}>
+          <Button
+            ref={yesButton}
+            colorPalette="green"
+            onClick={onConfirm}
+            loading={busy}
+            loadingText={`Yes, confirm ${count}`}
+            disabled={busy || confirmDisabled || count === 0}
+          >
             Yes, confirm {count}
           </Button>
         </DialogFooter>

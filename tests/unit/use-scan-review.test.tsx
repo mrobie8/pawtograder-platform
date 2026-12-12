@@ -100,7 +100,11 @@ async function renderLoaded(batchStatus = "review", onBatchChanged: () => Promis
     ({ status }: { status: string }) => useScanReview({ batchId: 5, classId: 7, batchStatus: status, onBatchChanged }),
     { initialProps: { status: batchStatus } }
   );
-  await waitFor(() => expect(hook.result.current.scans).toHaveLength(mockRows.length));
+  await waitFor(() => {
+    expect(hook.result.current.loaded).toBe(true);
+    expect(hook.result.current.rosterLoaded).toBe(true);
+    expect(hook.result.current.scans).toHaveLength(mockRows.length);
+  });
   return hook;
 }
 
@@ -201,7 +205,7 @@ describe("review progress (I3, I7)", () => {
     const before = mockRows[0].match_status;
     mockRows[0].match_status = "confirmed";
     try {
-      act(() => result.current.actions.refresh());
+      await act(() => result.current.actions.refresh());
       await waitFor(() => expect(result.current.progress).toEqual({ reviewed: 3, total: 3 }));
     } finally {
       mockRows[0].match_status = before;
@@ -573,6 +577,120 @@ describe("Finalize Progress Dialog S8 (SCRUM-19)", () => {
     expect(result.current.dialog).toBeNull();
     expect(result.current.matchesFrozen).toBe(true);
     expect(result.current.canFinalize).toBe(false);
+  });
+});
+
+describe("Ticket 17 (SCRUM-21): action safety", () => {
+  it("refuses the unavailable row actions even when invoked directly", async () => {
+    mockRows.push({ ...defaultRows()[1], id: 4, submission_id: 99 });
+    const { result, rerender } = await renderLoaded();
+    await act(async () => {
+      await result.current.actions.confirm(1);
+      await result.current.actions.assignStudent(4, "new-student");
+      await result.current.actions.confirm(4);
+      await result.current.actions.flag(4);
+    });
+    expect(mockWrites).toHaveLength(0);
+    for (const status of ["finalizing", "completed", "error"]) {
+      await act(async () => rerender({ status }));
+      await act(async () => {
+        await result.current.actions.assignStudent(1, "new-student");
+        await result.current.actions.confirm(2);
+        await result.current.actions.flag(1);
+        await result.current.actions.unflag(3);
+      });
+    }
+    expect(mockWrites).toHaveLength(0);
+  });
+
+  it.each([
+    ["assign", 1, "Update failed"],
+    ["confirm", 2, "Confirm failed"],
+    ["flag", 1, "Skip failed"],
+    ["unflag", 3, "Unflag failed"]
+  ] as const)("locks %s per row and clears the busy state after a rejected request", async (action, id, title) => {
+    mockRoster = [{ private_profile_id: "student-2", profiles: { name: "Ada Lovelace" }, users: null }];
+    mockRows[1].detected_name = "Ada Lovelace";
+    const { result } = await renderLoaded();
+    let reject!: (error: Error) => void;
+    mockWriteResult = () => new Promise((_, fail) => (reject = fail));
+    const invoke = () =>
+      action === "assign" ? result.current.actions.assignStudent(id, "student-2") : result.current.actions[action](id);
+    let pending!: Promise<void>;
+    act(() => {
+      pending = invoke();
+      void invoke();
+      void result.current.actions.flag(id);
+      void result.current.actions.finalize();
+    });
+    expect(result.current.busy.rows[id]).toBe(action);
+    expect(result.current.canFinalize).toBe(false);
+    expect(mockRpc).not.toHaveBeenCalled();
+    await waitFor(() => expect(mockWrites).toHaveLength(1));
+    await act(async () => {
+      reject(new Error("Network connection lost"));
+      await pending;
+    });
+    expect(result.current.busy.rows[id]).toBeUndefined();
+    expect(mockToaster.error).toHaveBeenCalledWith({ title, description: "Network connection lost" });
+    expect(mockToaster.success).not.toHaveBeenCalled();
+    expect(result.current.canFinalize).toBe(true);
+  });
+
+  it("does not confirm a spot-check that was opened before a batch froze", async () => {
+    mockRoster = [{ private_profile_id: "ada", profiles: { name: "Ada Lovelace" }, users: null }];
+    mockRows = [
+      {
+        ...defaultRows()[0],
+        detected_name: "Ada Lovelace",
+        matched_profile_id: "ada",
+        match_confidence: 1,
+        match_status: "suggested"
+      }
+    ];
+    const { result, rerender } = await renderLoaded();
+    await waitFor(() => expect(result.current.confidentCount).toBe(1));
+    act(() => result.current.actions.openSpotCheck());
+    expect(result.current.dialog?.kind).toBe("spotCheck");
+    const staleConfirm = result.current.actions.confirmAllConfident;
+    await act(async () => rerender({ status: "finalizing" }));
+    await act(async () => staleConfirm());
+    expect(mockWrites).toHaveLength(0);
+  });
+
+  it("does not report a successful enqueue as failed when the later batch refresh rejects", async () => {
+    mockRpc.mockResolvedValue({ data: 1, error: null });
+    const onBatchChanged = jest.fn(async () => {
+      throw new Error("Batch refresh failed");
+    });
+    const { result } = await renderLoaded("review", onBatchChanged);
+    await act(() => result.current.actions.finalize());
+    expect(result.current.dialog).toEqual({ kind: "finalize", submitting: false });
+    expect(result.current.canFinalize).toBe(false);
+    expect(result.current.summaryError).toBeNull();
+    expect(mockToaster.error).toHaveBeenCalledWith({ title: "Refresh failed", description: "Batch refresh failed" });
+    expect(mockToaster.error).not.toHaveBeenCalledWith(expect.objectContaining({ title: "Finalize failed" }));
+    await act(() => result.current.actions.finalize());
+    expect(mockRpc).toHaveBeenCalledTimes(1);
+  });
+
+  it("deduplicates Refresh and reports a rejected batch reload", async () => {
+    let reject!: (error: Error) => void;
+    const onBatchChanged = jest.fn(() => new Promise<void>((_, fail) => (reject = fail)));
+    const { result } = await renderLoaded("review", onBatchChanged);
+    let pending!: Promise<void>;
+    act(() => {
+      pending = result.current.actions.refresh();
+      void result.current.actions.refresh();
+    });
+    expect(result.current.busy.refresh).toBe(true);
+    expect(onBatchChanged).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      reject(new Error("Batch refresh failed"));
+      await pending;
+    });
+    expect(result.current.busy.refresh).toBe(false);
+    expect(mockToaster.error).toHaveBeenCalledWith({ title: "Refresh failed", description: "Batch refresh failed" });
   });
 });
 

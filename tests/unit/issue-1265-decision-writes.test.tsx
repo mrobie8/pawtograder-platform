@@ -209,3 +209,27 @@ test("a confirm that settles after another row's prompt opened leaves focus in t
   expect(screen.getByRole("alert")).toHaveTextContent("BRAVO TESTER");
   expect(document.activeElement).toBe(cancel);
 });
+
+test("Ticket 17: an in-flight Confirm is visibly loading and locks only its row and batch-wide writes", async () => {
+  mockRows = [
+    row(1, { matched_profile_id: "p3", detected_name: "Alpha Tester", match_confidence: 1 }),
+    row(2, { matched_profile_id: "p2", detected_name: "Dana Lee", match_confidence: 1 })
+  ];
+  let settle!: (r: Result) => void;
+  mockWriteResult = () => new Promise((resolve) => (settle = resolve));
+  review();
+  await screen.findByText("Alpha Tester", { selector: "p" });
+  const confirm = screen.getAllByRole("button", { name: "Confirm" })[0];
+  fireEvent.click(confirm);
+  fireEvent.click(confirm);
+  await waitFor(() => expect(confirm).toHaveAttribute("data-loading"));
+  expect(confirm).toBeDisabled();
+  expect(screen.getByLabelText("Student for exam #2")).toBeDisabled();
+  expect(screen.getAllByRole("button", { name: "Flag" })[0]).toBeDisabled();
+  expect(screen.getAllByRole("button", { name: "Confirm" })[1]).toBeEnabled();
+  expect(screen.getByRole("button", { name: /^Confirm all/ })).toBeDisabled();
+  await act(async () => settle({ error: { message: "Network timeout" } }));
+  expect(mockWrites).toHaveLength(1);
+  expect(mockToastError).toHaveBeenCalledWith({ title: "Confirm failed", description: "Network timeout" });
+  expect(confirm).toBeEnabled();
+});

@@ -184,3 +184,36 @@ describe("when the update fails (I10)", () => {
     expect(within(dialog).getByRole("button", { name: "Yes, confirm 2" })).toBeEnabled();
   });
 });
+
+describe("Ticket 17: stale or rejected spot-check", () => {
+  it("disables Yes if the batch freezes while the dialog is open", async () => {
+    const { rerender } = render(
+      <ChakraProvider value={defaultSystem}>
+        <MatchReview batchId={5} classId={7} batchStatus="review" onBatchChanged={jest.fn()} />
+      </ChakraProvider>
+    );
+    await waitFor(() => expect(confirmAllButton()).toBeEnabled());
+    const dialog = await openSpotCheck();
+    rerender(
+      <ChakraProvider value={defaultSystem}>
+        <MatchReview batchId={5} classId={7} batchStatus="finalizing" onBatchChanged={jest.fn()} />
+      </ChakraProvider>
+    );
+    const yes = within(dialog).getByRole("button", { name: "Yes, confirm 2" });
+    expect(yes).toBeDisabled();
+    fireEvent.click(yes);
+    expect(mockWrites).toHaveLength(0);
+  });
+
+  it("handles a rejected request without a success toast", async () => {
+    mockWriteResult = async () => {
+      throw new Error("Confirmation connection lost");
+    };
+    await renderReview();
+    const dialog = await openSpotCheck();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Yes, confirm 2" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Confirmation connection lost");
+    expect(mockToaster.success).not.toHaveBeenCalled();
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Yes, confirm 2" })).toBeEnabled());
+  });
+});

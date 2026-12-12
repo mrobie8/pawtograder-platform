@@ -1,6 +1,6 @@
 "use client";
 
-import type { PendingAcknowledgment, ScanReviewActions } from "@/hooks/useScanReview";
+import type { PendingAcknowledgment, RowAction, ScanReviewActions } from "@/hooks/useScanReview";
 import { namesEquivalent } from "@/lib/exam/nameAgreement";
 import { needsAcknowledgment, type CategorizeContext, type ScanReviewView } from "@/lib/exam/scanReview";
 import { Box, Button, HStack, Table, Text } from "@chakra-ui/react";
@@ -26,6 +26,9 @@ export function ScanRow({
   studentOptions,
   pendingAck,
   matchesFrozen,
+  rowAction,
+  canPickStudent,
+  rosterLoading,
   actions,
   confirmButtonRef
 }: {
@@ -36,12 +39,16 @@ export function ScanRow({
   /** The open "Confirm anyway" prompt when it is on this row, otherwise null. */
   pendingAck: PendingAcknowledgment | null;
   matchesFrozen: boolean;
+  rowAction?: RowAction;
+  canPickStudent: boolean;
+  rosterLoading: boolean;
   actions: ScanReviewActions;
   /** Receives this row's Confirm button, so focus can return to it after the prompt closes. */
   confirmButtonRef: (id: number, el: HTMLButtonElement | null) => void;
 }) {
   const { rosterName } = ctx;
-  const locked = r.category === "created" || matchesFrozen;
+  const locked = r.category === "created" || matchesFrozen || !!rowAction;
+  const confirmDisabled = locked || !r.matched_profile_id || !canPickStudent;
   return (
     <Table.Row
       onClick={() => actions.select(r.id)}
@@ -86,7 +93,8 @@ export function ScanRow({
             aria-label={`Student for exam #${r.exam_index + 1}`}
             placeholder="Search students…"
             isClearable
-            isDisabled={locked}
+            isDisabled={locked || !canPickStudent}
+            isLoading={rowAction === "assign" || rosterLoading}
             options={studentOptions}
             filterOption={filterByName}
             value={
@@ -120,13 +128,21 @@ export function ScanRow({
             <HStack gap={1}>
               {/* Cancel comes first, where Confirm was, and has focus: a repeated Enter or the
                   second click of a double-click on Confirm lands on it, not on the warning. */}
-              <Button size="xs" variant="ghost" autoFocus onClick={() => actions.cancelAcknowledgment(r.id)}>
+              <Button
+                size="xs"
+                variant="ghost"
+                autoFocus
+                disabled={!!rowAction}
+                onClick={() => actions.cancelAcknowledgment(r.id)}
+              >
                 Cancel
               </Button>
               <Button
                 size="xs"
                 colorPalette="orange"
-                disabled={locked}
+                disabled={confirmDisabled}
+                loading={rowAction === "confirm"}
+                loadingText="Confirm anyway"
                 onClick={() => actions.confirm(r.id, pendingAck)}
               >
                 Confirm anyway
@@ -140,16 +156,32 @@ export function ScanRow({
               variant="outline"
               ref={(el: HTMLButtonElement | null) => confirmButtonRef(r.id, el)}
               onClick={() => actions.confirm(r.id)}
-              disabled={locked}
+              disabled={confirmDisabled}
+              loading={rowAction === "confirm"}
+              loadingText="Confirm"
             >
               Confirm
             </Button>
             {r.category === "flagged" ? (
-              <Button size="xs" variant="ghost" onClick={() => actions.unflag(r.id)} disabled={locked}>
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => actions.unflag(r.id)}
+                disabled={locked}
+                loading={rowAction === "unflag"}
+                loadingText="Unflag"
+              >
                 Unflag
               </Button>
             ) : (
-              <Button size="xs" variant="ghost" onClick={() => actions.flag(r.id)} disabled={locked}>
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => actions.flag(r.id)}
+                disabled={locked}
+                loading={rowAction === "flag"}
+                loadingText="Flag"
+              >
                 Flag
               </Button>
             )}
