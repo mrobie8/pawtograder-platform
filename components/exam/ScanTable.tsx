@@ -1,6 +1,6 @@
 "use client";
 
-import type { PendingAcknowledgment, ScanReviewActions } from "@/hooks/useScanReview";
+import type { PendingAcknowledgment, RowAction, ScanReviewActions } from "@/hooks/useScanReview";
 import type { CategorizeContext, RosterStudent, ScanReviewView } from "@/lib/exam/scanReview";
 import { Table, Text } from "@chakra-ui/react";
 import { useMemo } from "react";
@@ -14,6 +14,9 @@ export function ScanTable({
   ctx,
   pendingAck,
   matchesFrozen,
+  rowBusy,
+  canPickStudent,
+  rosterLoading,
   actions,
   confirmButtonRef
 }: {
@@ -23,6 +26,9 @@ export function ScanTable({
   ctx: CategorizeContext;
   pendingAck: PendingAcknowledgment | null;
   matchesFrozen: boolean;
+  rowBusy: Partial<Record<number, RowAction>>;
+  canPickStudent: boolean;
+  rosterLoading: boolean;
   actions: ScanReviewActions;
   confirmButtonRef: (id: number, el: HTMLButtonElement | null) => void;
 }) {
@@ -73,6 +79,9 @@ export function ScanTable({
               studentOptions={studentOptions}
               pendingAck={pendingAck?.id === scan.id ? pendingAck : null}
               matchesFrozen={matchesFrozen}
+              rowAction={rowBusy[scan.id]}
+              canPickStudent={canPickStudent}
+              rosterLoading={rosterLoading}
               actions={actions}
               confirmButtonRef={confirmButtonRef}
             />

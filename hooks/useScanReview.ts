@@ -56,6 +56,13 @@ export type ScanReviewDialog =
 /** Which rows the table shows: one review category, or every row. */
 export type CategoryFilter = ScanCategory | "all";
 
+/** The mutation in flight for a single row. Other rows remain independently reviewable. */
+export type RowAction = "assign" | "confirm" | "flag" | "unflag";
+
+function isMatchFrozen(status: string) {
+  return status === "finalizing" || status === "completed" || status === "error";
+}
+
 /** Everything the view can ask for. The view calls these and never talks to Supabase. */
 export type ScanReviewActions = {
   /** Selects a scan, or clears the selection with null. */
@@ -97,7 +104,7 @@ export type ScanReviewActions = {
   /** Closes the open dialog (never dismisses the finalize progress dialog while finalizing). */
   closeDialog(): void;
   /** Reloads the scans and the batch, and the roster if it failed to load. */
-  refresh(): void;
+  refresh(): Promise<void>;
 };
 
 export function useScanReview({
@@ -122,6 +129,9 @@ export function useScanReview({
   const [finalizeBusy, setFinalizeBusy] = useState(false);
   const [confirmAllBusy, setConfirmAllBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [rosterLoaded, setRosterLoaded] = useState(false);
+  const [rowBusy, setRowBusy] = useState<Partial<Record<number, RowAction>>>({});
+  const [refreshing, setRefreshing] = useState(false);
   const [pendingAck, setPendingAck] = useState<PendingAcknowledgment | null>(null);
   const [dialog, setDialog] = useState<ScanReviewDialog | null>(null);
   const [summaryOpen, setSummaryOpen] = useState(false);
@@ -139,6 +149,9 @@ export function useScanReview({
   const latestBatchStatus = useRef(batchStatus);
   latestBatchStatus.current = batchStatus;
   const finalizeRunning = useRef(false);
+  const confirmAllRunning = useRef(false);
+  const rowActionsRunning = useRef(new Map<number, RowAction>());
+  const refreshRunning = useRef(false);
   const finalizeDialogOpen = useRef(false);
   // Tracks an in-session finalization so S8 closes automatically on completed/error (SCRUM-19).
   const finalizingWatch = useRef<{ startedFrom: string; sawFinalizing: boolean } | null>(null);
@@ -205,26 +218,39 @@ export function useScanReview({
 
   const load = useCallback(async () => {
     const seq = ++loadSeq.current;
-    const result = await loadScans(createClient(), batchId);
-    if (!mounted.current || seq !== loadSeq.current) return;
-    // A failed refresh keeps the last rows instead of emptying the table.
-    setScansError(result.error);
-    if (result.error !== null) return;
-    setScans(result.data);
-    setLoaded(true);
-  }, [batchId]);
+    try {
+      const result = await loadScans(createClient(), batchId);
+      if (!mounted.current || seq !== loadSeq.current) return;
+      // A failed refresh keeps the last rows instead of emptying the table.
+      setScansError(result.error);
+      if (result.error !== null) return;
+      setScans(result.data);
+      setLoaded(true);
+    } catch (error) {
+      if (mounted.current && seq === loadSeq.current) {
+        setScansError(getUserFacingErrorMessage(error, { role: errorRole }));
+      }
+    }
+  }, [batchId, errorRole]);
 
   // The roster does not change while the page is open, so a successful load is kept and not repeated
   // on every poll. A failed one is retried: by the poll below and by Refresh.
   const rosterSeq = useRef(0);
   const loadRoster = useCallback(async () => {
     const seq = ++rosterSeq.current;
-    const result = await fetchRoster(createClient(), classId);
-    if (!mounted.current || seq !== rosterSeq.current) return;
-    setRosterError(result.error);
-    if (result.error !== null) return;
-    setRoster(result.data);
-  }, [classId]);
+    try {
+      const result = await fetchRoster(createClient(), classId);
+      if (!mounted.current || seq !== rosterSeq.current) return;
+      setRosterError(result.error);
+      if (result.error !== null) return;
+      setRoster(result.data);
+      setRosterLoaded(true);
+    } catch (error) {
+      if (mounted.current && seq === rosterSeq.current) {
+        setRosterError(getUserFacingErrorMessage(error, { role: errorRole }));
+      }
+    }
+  }, [classId, errorRole]);
   useEffect(() => {
     void loadRoster();
   }, [loadRoster]);
@@ -260,7 +286,52 @@ export function useScanReview({
   // (exam_scanned_submission_freeze_match), so the page does not offer them either. An errored batch
   // is shown read-only too (#1270): its finalize messages may still be running, and the way back to
   // editing is Retry processing, which returns it to review.
-  const matchesFrozen = batchStatus === "finalizing" || batchStatus === "completed" || batchStatus === "error";
+  const matchesFrozen = isMatchFrozen(batchStatus);
+  const editsBlocked =
+    matchesFrozen ||
+    finalizeBusy ||
+    confirmAllBusy ||
+    queuedFrom === batchStatus ||
+    dialog?.kind === "finalize" ||
+    !loaded ||
+    scansError !== null;
+  const canPickStudent = rosterLoaded && rosterError === null;
+
+  // Check the latest status even when called from a stale event handler or a keyboard shortcut.
+  const canEditBatch = useCallback(
+    () =>
+      !isMatchFrozen(latestBatchStatus.current) &&
+      !finalizeRunning.current &&
+      !finalizeDialogOpen.current &&
+      queuedFromRef.current !== latestBatchStatus.current &&
+      !confirmAllRunning.current &&
+      loaded &&
+      scansError === null,
+    [loaded, scansError]
+  );
+  const canEditRow = useCallback(
+    (row: ScanRow | undefined): row is ScanRow =>
+      !!row && row.submission_id == null && canEditBatch() && !rowActionsRunning.current.has(row.id),
+    [canEditBatch]
+  );
+
+  // Claim synchronously, before React renders disabled controls. Keep the lock through the reload.
+  const runRowAction = useCallback(
+    async (id: number, action: RowAction, errorTitle: string, write: () => Promise<void>) => {
+      if (rowActionsRunning.current.has(id)) return;
+      rowActionsRunning.current.set(id, action);
+      setRowBusy(Object.fromEntries(rowActionsRunning.current));
+      try {
+        await write();
+      } catch (error) {
+        toaster.error({ title: errorTitle, description: getUserFacingErrorMessage(error, { role: errorRole }) });
+      } finally {
+        rowActionsRunning.current.delete(id);
+        if (mounted.current) setRowBusy(Object.fromEntries(rowActionsRunning.current));
+      }
+    },
+    [errorRole]
+  );
 
   // What the view shows: every row with its category and without its confidence (SCRUM-5: staff
   // never see match_confidence), then only the rows in the chosen category.
@@ -277,17 +348,19 @@ export function useScanReview({
   const assignStudent = useCallback(
     async (id: number, profileId: string | null) => {
       const row = scans.find((r) => r.id === id);
-      if (!row) return;
-      const result = await setMatch(createClient(), row, profileId);
-      if (result.error !== null) {
-        toaster.error({ title: "Update failed", description: result.error });
-        return;
-      }
-      if (!result.applied) toaster.error({ title: "This exam changed while you were choosing. Check it again." });
-      setPendingAck((p) => (p?.id === id ? null : p));
-      await load();
+      if (!canEditRow(row) || !canPickStudent || row.matched_profile_id === profileId) return;
+      await runRowAction(id, "assign", "Update failed", async () => {
+        const result = await setMatch(createClient(), row, profileId);
+        if (result.error !== null) {
+          toaster.error({ title: "Update failed", description: result.error });
+          return;
+        }
+        if (!result.applied) toaster.error({ title: "This exam changed while you were choosing. Check it again." });
+        setPendingAck((p) => (p?.id === id ? null : p));
+        await load();
+      });
     },
-    [scans, load]
+    [scans, load, canEditRow, canPickStudent, runRowAction]
   );
 
   // The prompt on screen, for cancelAcknowledgment to compare against without a stale closure.
@@ -306,7 +379,8 @@ export function useScanReview({
   const confirm = useCallback(
     async (id: number, acknowledged?: Omit<PendingAcknowledgment, "id">) => {
       const row = scans.find((r) => r.id === id);
-      if (!row?.matched_profile_id) {
+      if (!canEditRow(row) || !canPickStudent) return;
+      if (!row.matched_profile_id) {
         toaster.error({ title: "Pick a student first" });
         return;
       }
@@ -317,55 +391,62 @@ export function useScanReview({
         setPendingAck({ id, profileId: row.matched_profile_id, detectedName: row.detected_name });
         return;
       }
-      const result = await confirmMatch(createClient(), { ...row, matched_profile_id: row.matched_profile_id });
-      if (acknowledged) cancelAcknowledgment(id);
-      if (result.error !== null) {
-        toaster.error({ title: "Confirm failed", description: result.error });
-        return;
-      }
-      if (!result.applied) toaster.error({ title: "This exam's match changed. Check it again before confirming." });
-      await load();
+      const profileId = row.matched_profile_id;
+      await runRowAction(id, "confirm", "Confirm failed", async () => {
+        const result = await confirmMatch(createClient(), { ...row, matched_profile_id: profileId });
+        if (result.error !== null) {
+          toaster.error({ title: "Confirm failed", description: result.error });
+          return;
+        }
+        if (acknowledged) cancelAcknowledgment(id);
+        if (!result.applied) toaster.error({ title: "This exam's match changed. Check it again before confirming." });
+        await load();
+      });
     },
-    [scans, load, ctx, cancelAcknowledgment]
+    [scans, load, ctx, cancelAcknowledgment, canEditRow, canPickStudent, runRowAction]
   );
 
   const flag = useCallback(
     async (id: number) => {
       const row = scans.find((r) => r.id === id);
-      if (!row || row.submission_id != null || matchesFrozen) return;
-      const result = await skipScan(createClient(), row);
-      if (result.error !== null) {
-        toaster.error({ title: "Skip failed", description: result.error });
-        return;
-      }
-      if (!result.applied) toaster.error({ title: "This exam changed before it was skipped. Check it again." });
-      setPendingAck((p) => (p?.id === id ? null : p));
-      await load();
+      if (!canEditRow(row) || row.match_status === "skipped") return;
+      await runRowAction(id, "flag", "Skip failed", async () => {
+        const result = await skipScan(createClient(), row);
+        if (result.error !== null) {
+          toaster.error({ title: "Skip failed", description: result.error });
+          return;
+        }
+        if (!result.applied) toaster.error({ title: "This exam changed before it was skipped. Check it again." });
+        setPendingAck((p) => (p?.id === id ? null : p));
+        await load();
+      });
     },
-    [scans, matchesFrozen, load]
+    [scans, canEditRow, runRowAction, load]
   );
 
   const unflag = useCallback(
     async (id: number) => {
       const row = scans.find((r) => r.id === id);
-      if (!row || row.submission_id != null || matchesFrozen || row.match_status !== "skipped") return;
-      const result = await unflagScan(createClient(), row);
-      if (result.error !== null) {
-        toaster.error({ title: "Unflag failed", description: result.error });
-        return;
-      }
-      if (!result.applied) toaster.error({ title: "This exam changed before it was unflagged. Check it again." });
-      setPendingAck((p) => (p?.id === id ? null : p));
-      await load();
+      if (!canEditRow(row) || row.match_status !== "skipped") return;
+      await runRowAction(id, "unflag", "Unflag failed", async () => {
+        const result = await unflagScan(createClient(), row);
+        if (result.error !== null) {
+          toaster.error({ title: "Unflag failed", description: result.error });
+          return;
+        }
+        if (!result.applied) toaster.error({ title: "This exam changed before it was unflagged. Check it again." });
+        setPendingAck((p) => (p?.id === id ? null : p));
+        await load();
+      });
     },
-    [scans, matchesFrozen, load]
+    [scans, canEditRow, runRowAction, load]
   );
 
   // ScanPreview owns its asynchronous image load and cancels it when the dialog closes.
   const viewScan = useCallback(
     (id: number) => {
       const row = scans.find((r) => r.id === id);
-      if (!row || finalizeRunning.current || finalizeDialogOpen.current) return;
+      if (!row || confirmAllRunning.current || finalizeRunning.current || finalizeDialogOpen.current) return;
       setDialog({ kind: "scan", examIndex: row.exam_index, scanId: id });
     },
     [scans]
@@ -374,11 +455,9 @@ export function useScanReview({
   // the dialog state so the view never holds a confidence. Yes confirms these rows, the ones the
   // reviewer was shown, not whatever is Confident by the time Yes is pressed.
   const spotChecked = useRef<ConfidentScan[]>([]);
-  // A ref as well as state: two clicks in one frame both see confirmAllBusy as false.
-  const confirmAllRunning = useRef(false);
 
   const openSpotCheck = useCallback(() => {
-    if (matchesFrozen || finalizeRunning.current || finalizeDialogOpen.current) return;
+    if (!canEditBatch() || !canPickStudent || rowActionsRunning.current.size > 0) return;
     const rows = confidentScans(scans, ctx);
     if (rows.length === 0) return;
     spotChecked.current = rows;
@@ -392,10 +471,10 @@ export function useScanReview({
         studentName: ctx.rosterName(r.matched_profile_id)
       }))
     });
-  }, [matchesFrozen, scans, ctx]);
+  }, [canEditBatch, canPickStudent, scans, ctx]);
 
   const confirmAllConfident = useCallback(async () => {
-    if (confirmAllRunning.current) return;
+    if (!canEditBatch() || !canPickStudent || rowActionsRunning.current.size > 0) return;
     const rows = spotChecked.current;
     if (rows.length === 0) return;
     confirmAllRunning.current = true;
@@ -417,15 +496,24 @@ export function useScanReview({
           description: "The others changed after the spot-check opened. Check them again."
         });
       }
+    } catch (error) {
+      const message = getUserFacingErrorMessage(error, { role: errorRole });
+      setDialog((d) => (d?.kind === "spotCheck" ? { ...d, error: message } : d));
     } finally {
-      confirmAllRunning.current = false;
-      setConfirmAllBusy(false);
       await load();
+      confirmAllRunning.current = false;
+      if (mounted.current) setConfirmAllBusy(false);
     }
-  }, [load]);
+  }, [load, canEditBatch, canPickStudent, errorRole]);
 
   const openSummary = useCallback(() => {
-    if (confirmAllRunning.current || finalizeRunning.current || finalizeDialogOpen.current) return;
+    if (
+      rowActionsRunning.current.size > 0 ||
+      confirmAllRunning.current ||
+      finalizeRunning.current ||
+      finalizeDialogOpen.current
+    )
+      return;
     spotChecked.current = [];
     setDialog((d) => (d?.kind === "finalize" ? d : null));
     setSummaryError(null);
@@ -448,12 +536,26 @@ export function useScanReview({
   // Rows that are not FINALIZED, not rows without a submission id: see eligibleForSubmission.
   const unfinalizedCount = eligibleForSubmission(scans).length;
 
+  // Keep a failed status refresh distinct from a failed write. A successful enqueue must not
+  // reopen Finalize or be reported as rejected just because the subsequent batch read failed.
+  const reloadBatch = useCallback(async () => {
+    try {
+      await onBatchChanged();
+    } catch (error) {
+      toaster.error({ title: "Refresh failed", description: getUserFacingErrorMessage(error, { role: errorRole }) });
+    }
+  }, [onBatchChanged, errorRole]);
+
   const finalize = useCallback(async () => {
     if (
       finalizeRunning.current ||
-      batchStatus === "finalizing" ||
-      batchStatus === "completed" ||
-      queuedFromRef.current === batchStatus ||
+      confirmAllRunning.current ||
+      rowActionsRunning.current.size > 0 ||
+      !loaded ||
+      scansError !== null ||
+      latestBatchStatus.current === "finalizing" ||
+      latestBatchStatus.current === "completed" ||
+      queuedFromRef.current === latestBatchStatus.current ||
       unfinalizedCount === 0
     ) {
       return;
@@ -495,12 +597,6 @@ export function useScanReview({
         finalizeDialogOpen.current = false;
         setDialog((d) => (d?.kind === "finalize" ? null : d));
       }
-      // The RPC moved the batch to 'finalizing'. Reload here and in the parent, so the page shows
-      // that and starts polling, instead of the review state it had before the click (#1262).
-      // Awaited, so Finalize stays disabled until the parent has seen 'finalizing'; otherwise a
-      // second click in that gap queues every row again.
-      await load();
-      await onBatchChanged();
     } catch (e) {
       if (!mounted.current) return;
       finalizingWatch.current = null;
@@ -510,22 +606,30 @@ export function useScanReview({
       const msg = getUserFacingErrorMessage(e, { role: errorRole });
       setSummaryError(msg);
       toaster.error({ title: "Finalize failed", description: msg });
-      // A refusal usually means this screen is out of date, for example another grader's Retry
-      // processing is running. Reload so the page shows the batch as it is now.
-      await load();
-      await onBatchChanged();
     } finally {
+      // A successful enqueue moved the batch to finalizing; a refusal may mean the screen is stale.
+      // In either case reload, keeping the action locked until both reads have settled.
+      if (mounted.current) {
+        await load();
+        await reloadBatch();
+      }
       finalizeRunning.current = false;
       if (mounted.current) setFinalizeBusy(false);
     }
-  }, [batchId, batchStatus, unfinalizedCount, load, onBatchChanged, errorRole]);
+  }, [batchId, batchStatus, unfinalizedCount, load, reloadBatch, errorRole, loaded, scansError]);
 
-  const refresh = useCallback(() => {
-    // The batch too, so its badge and frozen state agree with the rows (#1262 step 5).
-    void load();
-    void onBatchChanged();
-    if (rosterError) void loadRoster();
-  }, [load, onBatchChanged, rosterError, loadRoster]);
+  const refresh = useCallback(async () => {
+    if (refreshRunning.current) return;
+    refreshRunning.current = true;
+    setRefreshing(true);
+    try {
+      // The batch too, so its badge and frozen state agree with the rows (#1262 step 5).
+      await Promise.all([load(), reloadBatch(), !rosterLoaded || rosterError ? loadRoster() : undefined]);
+    } finally {
+      refreshRunning.current = false;
+      if (mounted.current) setRefreshing(false);
+    }
+  }, [load, reloadBatch, rosterLoaded, rosterError, loadRoster]);
 
   // Arrow-key movement walks the rows on screen, so it never lands on one the filter hides.
   const selectNext = useCallback(() => {
@@ -593,7 +697,11 @@ export function useScanReview({
   // Errored batches freeze match edits (matchesFrozen) but still allow finishing confirmed,
   // unfinalized exams without retrying (#1270). Finalizing and completed batches cannot finalize.
   const canFinalize =
+    loaded &&
+    scansError === null &&
     !finalizeBusy &&
+    !confirmAllBusy &&
+    Object.keys(rowBusy).length === 0 &&
     batchStatus !== "finalizing" &&
     batchStatus !== "completed" &&
     queuedFrom !== batchStatus &&
@@ -616,7 +724,10 @@ export function useScanReview({
     loaded,
     scansError,
     rosterError,
-    busy: { finalize: finalizeBusy, confirmAll: confirmAllBusy },
+    rosterLoaded,
+    canPickStudent,
+    editsBlocked,
+    busy: { finalize: finalizeBusy, confirmAll: confirmAllBusy, rows: rowBusy, refresh: refreshing },
     pendingAck,
     dialog,
     summaryOpen,

@@ -235,3 +235,15 @@ describe("Created scans are locked", () => {
     expect(within(examRow(6)).getByLabelText("Student for exam #6")).toBeEnabled();
   });
 });
+
+describe("Ticket 17 — unavailable actions (I4)", () => {
+  it("disables Confirm on an unmatched or flagged row with no student, but leaves Flag/Unflag available", async () => {
+    await renderReview();
+    const unmatched = within(examRow(5));
+    expect(unmatched.getByRole("button", { name: "Confirm" })).toBeDisabled();
+    expect(unmatched.getByRole("button", { name: "Flag" })).toBeEnabled();
+    const flagged = within(examRow(7));
+    expect(flagged.getByRole("button", { name: "Confirm" })).toBeDisabled();
+    expect(flagged.getByRole("button", { name: "Unflag" })).toBeEnabled();
+  });
+});

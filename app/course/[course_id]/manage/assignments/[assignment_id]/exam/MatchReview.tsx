@@ -44,6 +44,9 @@ export default function MatchReview({
     roster,
     ctx,
     loaded,
+    rosterLoaded,
+    canPickStudent,
+    editsBlocked,
     scansError,
     rosterError,
     busy,
@@ -64,6 +67,7 @@ export default function MatchReview({
 
   const scanDialog = dialog?.kind === "scan" ? dialog : null;
   const finalizeDialog = dialog?.kind === "finalize" ? dialog : null;
+  const bulkDisabled = editsBlocked || !canPickStudent || Object.keys(busy.rows).length > 0;
 
   // An errored batch that never got as far as matching has nothing to review.
   if (batchStatus === "error" && loaded && scans.length === 0) return null;
@@ -71,7 +75,7 @@ export default function MatchReview({
   return (
     <VStack align="stretch" gap={3}>
       <HStack justify="space-between">
-        <Heading size="sm">Review matches ({scans.length} exams)</Heading>
+        <Heading size="sm">Review matches{loaded ? ` (${scans.length} exams)` : ""}</Heading>
         {!summaryOpen && (
           <HStack gap={2}>
             {/* Opens the spot-check; nothing is written until its Yes (F11). */}
@@ -79,7 +83,9 @@ export default function MatchReview({
               size="sm"
               variant="outline"
               onClick={actions.openSpotCheck}
-              disabled={confidentCount === 0 || matchesFrozen || busy.confirmAll}
+              disabled={confidentCount === 0 || bulkDisabled}
+              loading={busy.confirmAll}
+              loadingText={`Confirm all (${confidentCount})`}
             >
               Confirm all ({confidentCount})
             </Button>
@@ -92,6 +98,18 @@ export default function MatchReview({
       {/* Always mounted, so screen readers announce the first progress text, not only changes. The
           counter waits for the first load, so it never says "0 of 0" for a batch that has exams. */}
       <HStack role="status" gap={4} wrap="wrap">
+        {!loaded && !scansError && (
+          <>
+            <Spinner size="xs" />
+            <Text fontSize="sm">Loading matches…</Text>
+          </>
+        )}
+        {!rosterLoaded && !rosterError && (
+          <>
+            <Spinner size="xs" />
+            <Text fontSize="sm">Loading student list…</Text>
+          </>
+        )}
         {loaded && (
           <Text fontSize="sm" fontWeight="medium">
             {progress.reviewed} of {progress.total} reviewed
@@ -109,12 +127,12 @@ export default function MatchReview({
         )}
       </HStack>
       {scansError && (
-        <Text fontSize="xs" color="fg.error">
+        <Text role="alert" fontSize="xs" color="fg.error">
           Couldn&apos;t refresh the matches ({scansError}). What you see may be out of date.
         </Text>
       )}
       {rosterError && (
-        <Text fontSize="xs" color="fg.error">
+        <Text role="alert" fontSize="xs" color="fg.error">
           Couldn&apos;t load the student list ({rosterError}). Retrying; until then no student can be picked.
         </Text>
       )}
@@ -147,20 +165,32 @@ export default function MatchReview({
             total={scans.length}
             onChange={actions.setCategoryFilter}
           />
-          <ScanTable
-            rows={visibleRows}
-            selectedScanId={selectedScanId}
-            roster={roster}
-            ctx={ctx}
-            pendingAck={pendingAck}
-            matchesFrozen={matchesFrozen}
-            actions={actions}
-            confirmButtonRef={confirmButtonRef}
-          />
+          {loaded && (
+            <ScanTable
+              rows={visibleRows}
+              selectedScanId={selectedScanId}
+              roster={roster}
+              ctx={ctx}
+              pendingAck={pendingAck}
+              matchesFrozen={editsBlocked}
+              rowBusy={busy.rows}
+              canPickStudent={canPickStudent}
+              rosterLoading={!rosterLoaded && !rosterError}
+              actions={actions}
+              confirmButtonRef={confirmButtonRef}
+            />
+          )}
         </>
       )}
       <Flex>
-        <Button size="xs" variant="ghost" onClick={actions.refresh}>
+        <Button
+          size="xs"
+          variant="ghost"
+          onClick={() => void actions.refresh()}
+          loading={busy.refresh}
+          loadingText="Refresh"
+          disabled={busy.refresh}
+        >
           Refresh
         </Button>
       </Flex>
@@ -169,6 +199,7 @@ export default function MatchReview({
         rows={dialog?.kind === "spotCheck" ? dialog.rows : null}
         error={dialog?.kind === "spotCheck" ? dialog.error : null}
         busy={busy.confirmAll}
+        confirmDisabled={bulkDisabled}
         onConfirm={() => void actions.confirmAllConfident()}
         onCancel={actions.closeDialog}
       />

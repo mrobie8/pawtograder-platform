@@ -36,6 +36,11 @@ function ExamScansPageContent() {
   const [batches, setBatches] = useState<Batch[]>([]);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [hasFile, setHasFile] = useState(false);
+  const [examLoadError, setExamLoadError] = useState<string | null>(null);
+  const uploadingRef = useRef(false);
+  const examLoadRunning = useRef(false);
+  const validPageCount = Number.isInteger(pagesPerExam) && pagesPerExam > 0;
   // Pages with OCR done, per batch that is reading pages.
   const [pagesRead, setPagesRead] = useState<Record<number, number>>({});
   const [refreshError, setRefreshError] = useState<string | null>(null);
@@ -53,64 +58,82 @@ function ExamScansPageContent() {
     };
   }, []);
 
-  const loadBatches = useCallback(async (exam: number) => {
-    const seq = ++loadSeq.current;
-    const supabase = createClient();
-    const { data, error } = await supabase
-      .from("exam_scan_batches")
-      .select("id, status, total_pages, pages_per_exam, error")
-      .eq("exam_id", exam)
-      .order("id", { ascending: false });
-    if (!mounted.current || seq !== loadSeq.current) return;
-    if (error) {
-      // Keep the last list on screen; say that it may be stale instead of toasting every poll.
-      setRefreshError(error.message);
-      return;
-    }
-    const loaded = (data ?? []) as Batch[];
-    // Same check the match step waits on (exam-async-worker doMatch): a page is read once ocr_data is set.
-    const counts = await Promise.all(
-      loaded
-        .filter((b) => b.status === "ocr")
-        .map(async (b) => {
-          const { count, error: countError } = await supabase
-            .from("exam_scan_pages")
-            .select("id", { count: "exact", head: true })
-            .eq("batch_id", b.id)
-            .not("ocr_data", "is", null);
-          return { id: b.id, count, countError };
-        })
-    );
-    if (!mounted.current || seq !== loadSeq.current) return;
-    const failedCount = counts.find((c) => c.countError)?.countError;
-    setRefreshError(failedCount ? failedCount.message : null);
-    setBatches(loaded);
-    // A count that failed keeps its last value rather than showing a made-up 0.
-    setPagesRead((previous) =>
-      Object.fromEntries(counts.map((c) => [c.id, c.countError ? (previous[c.id] ?? 0) : (c.count ?? 0)]))
-    );
-  }, []);
+  const loadBatches = useCallback(
+    async (exam: number) => {
+      const seq = ++loadSeq.current;
+      try {
+        const supabase = createClient();
+        const { data, error } = await supabase
+          .from("exam_scan_batches")
+          .select("id, status, total_pages, pages_per_exam, error")
+          .eq("exam_id", exam)
+          .order("id", { ascending: false });
+        if (!mounted.current || seq !== loadSeq.current) return;
+        if (error) {
+          // Keep the last list on screen; say that it may be stale instead of toasting every poll.
+          setRefreshError(error.message);
+          return;
+        }
+        const loaded = (data ?? []) as Batch[];
+        // Same check the match step waits on (exam-async-worker doMatch): a page is read once ocr_data is set.
+        const counts = await Promise.all(
+          loaded
+            .filter((b) => b.status === "ocr")
+            .map(async (b) => {
+              const { count, error: countError } = await supabase
+                .from("exam_scan_pages")
+                .select("id", { count: "exact", head: true })
+                .eq("batch_id", b.id)
+                .not("ocr_data", "is", null);
+              return { id: b.id, count, countError };
+            })
+        );
+        if (!mounted.current || seq !== loadSeq.current) return;
+        const failedCount = counts.find((c) => c.countError)?.countError;
+        setRefreshError(failedCount ? failedCount.message : null);
+        setBatches(loaded);
+        // A count that failed keeps its last value rather than showing a made-up 0.
+        setPagesRead((previous) =>
+          Object.fromEntries(counts.map((c) => [c.id, c.countError ? (previous[c.id] ?? 0) : (c.count ?? 0)]))
+        );
+      } catch (error) {
+        if (mounted.current && seq === loadSeq.current) {
+          setRefreshError(getUserFacingErrorMessage(error, { role: errorRole }));
+        }
+      }
+    },
+    [errorRole]
+  );
 
   const load = useCallback(async () => {
-    const supabase = createClient();
-    const { data: exam, error } = await supabase
-      .from("exams")
-      .select("id, num_pages")
-      .eq("assignment_id", assignmentId)
-      .maybeSingle();
-    if (error) {
-      toaster.error({ title: "Failed to load exam", description: error.message });
-      setLoading(false);
-      return;
+    if (examLoadRunning.current) return;
+    examLoadRunning.current = true;
+    setLoading(true);
+    setExamLoadError(null);
+    try {
+      const supabase = createClient();
+      const { data: exam, error } = await supabase
+        .from("exams")
+        .select("id, num_pages")
+        .eq("assignment_id", assignmentId)
+        .maybeSingle();
+      if (error) throw error;
+      if (!mounted.current) return;
+      setExamId(exam?.id ?? null);
+      if (exam) {
+        setNumPages(exam.num_pages || 1);
+        setPagesPerExam(exam.num_pages || 1);
+        await loadBatches(exam.id);
+      }
+    } catch (error) {
+      if (mounted.current) {
+        setExamLoadError(getUserFacingErrorMessage(error, { role: errorRole }));
+      }
+    } finally {
+      examLoadRunning.current = false;
+      if (mounted.current) setLoading(false);
     }
-    if (exam) {
-      setExamId(exam.id);
-      setNumPages(exam.num_pages || 1);
-      setPagesPerExam(exam.num_pages || 1);
-      await loadBatches(exam.id);
-    }
-    setLoading(false);
-  }, [assignmentId, loadBatches]);
+  }, [assignmentId, loadBatches, errorRole]);
 
   useEffect(() => {
     load();
@@ -144,31 +167,41 @@ function ExamScansPageContent() {
   }, [examId, working, refreshFailed, loadBatches]);
 
   const onUpload = useCallback(async () => {
-    if (!examId) return;
+    if (!examId || uploadingRef.current || processingRef.current) return;
     const file = fileRef.current?.files?.[0];
     if (!file) {
       toaster.error({ title: "Choose a scanned PDF first" });
       return;
     }
+    if (!validPageCount) {
+      toaster.error({ title: "Pages per exam must be a positive whole number" });
+      return;
+    }
+    uploadingRef.current = true;
     setUploading(true);
     try {
       const supabase = createClient();
       const { batchId, totalPages } = await uploadExamScanBatch(supabase, courseId, examId, file, pagesPerExam);
       toaster.success({ title: `Uploaded ${totalPages} page(s) as batch #${batchId}` });
+      if (fileRef.current) fileRef.current.value = "";
+      setHasFile(false);
       await loadBatches(examId);
     } catch (e) {
       toaster.error({ title: "Upload failed", description: getUserFacingErrorMessage(e, { role: errorRole }) });
       // The upload may have created its batch before failing; examClient marks it as an incomplete upload.
       await loadBatches(examId);
     } finally {
-      setUploading(false);
+      uploadingRef.current = false;
+      if (mounted.current) setUploading(false);
     }
-  }, [examId, courseId, pagesPerExam, loadBatches, errorRole]);
+  }, [examId, courseId, pagesPerExam, loadBatches, errorRole, validPageCount]);
 
   const process = useCallback(
     async (batchId: number) => {
       // The ref, not the state, stops a double click: both clicks run before a re-render.
-      if (processingRef.current) return;
+      if (processingRef.current || uploadingRef.current || refreshError) return;
+      const batch = batches.find((b) => b.id === batchId);
+      if (!batch || (batch.status !== "uploaded" && (batch.status !== "error" || isIncompleteUpload(batch)))) return;
       processingRef.current = true;
       setProcessingId(batchId);
       try {
@@ -179,15 +212,29 @@ function ExamScansPageContent() {
           toaster.success({ title: "Processing started" });
           if (examId) await loadBatches(examId);
         }
+      } catch (error) {
+        toaster.error({ title: "Process failed", description: getUserFacingErrorMessage(error, { role: errorRole }) });
       } finally {
         processingRef.current = false;
-        setProcessingId(null);
+        if (mounted.current) setProcessingId(null);
       }
     },
-    [examId, loadBatches]
+    [examId, loadBatches, batches, refreshError, errorRole]
   );
 
-  if (loading) return <Spinner />;
+  if (loading) return <Spinner aria-label="Loading exam and scan batches" />;
+  if (examLoadError) {
+    return (
+      <VStack align="start" gap={3} pt={2}>
+        <Text role="alert" color="fg.error">
+          Couldn&apos;t load the exam ({examLoadError}).
+        </Text>
+        <Button size="sm" onClick={() => void load()}>
+          Retry
+        </Button>
+      </VStack>
+    );
+  }
   if (!examId) {
     return (
       <VStack align="start" gap={3} pt={2}>
@@ -210,18 +257,37 @@ function ExamScansPageContent() {
           {numPages} page(s)).
         </Text>
         <HStack>
-          <Input ref={fileRef} type="file" accept="application/pdf" size="sm" maxW="320px" />
+          <Input
+            ref={fileRef}
+            aria-label="Scanned PDF"
+            type="file"
+            accept="application/pdf"
+            size="sm"
+            maxW="320px"
+            disabled={uploading || processingId !== null}
+            onChange={(e) => setHasFile(!!e.target.files?.[0])}
+          />
           <HStack>
             <Text fontSize="xs">Pages/exam</Text>
             <Input
               size="sm"
               type="number"
               width="70px"
+              aria-label="Pages per exam"
+              min={1}
+              step={1}
+              disabled={uploading || processingId !== null}
               value={pagesPerExam}
-              onChange={(e) => setPagesPerExam(Math.max(1, Number(e.target.value)))}
+              onChange={(e) => setPagesPerExam(Number(e.target.value))}
             />
           </HStack>
-          <Button size="sm" onClick={onUpload} loading={uploading}>
+          <Button
+            size="sm"
+            onClick={onUpload}
+            loading={uploading}
+            loadingText="Uploading scans"
+            disabled={!hasFile || !validPageCount || uploading || processingId !== null}
+          >
             Upload scans
           </Button>
         </HStack>
@@ -230,7 +296,7 @@ function ExamScansPageContent() {
       <ScanRegions.Provider value={getRegions}>
         <VStack align="stretch" gap={4}>
           {refreshError && (
-            <Text fontSize="xs" color="fg.error">
+            <Text role="alert" fontSize="xs" color="fg.error">
               Couldn&apos;t refresh the batches ({refreshError}). What you see may be out of date.
             </Text>
           )}
@@ -252,7 +318,8 @@ function ExamScansPageContent() {
                       size="xs"
                       onClick={() => process(b.id)}
                       loading={processingId === b.id}
-                      disabled={processingId !== null}
+                      loadingText="Starting processing"
+                      disabled={processingId !== null || uploading || refreshError !== null}
                     >
                       {b.status === "error" ? "Retry processing" : "Process (OCR + match)"}
                     </Button>

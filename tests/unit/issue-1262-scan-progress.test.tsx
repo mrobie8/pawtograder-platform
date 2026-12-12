@@ -35,6 +35,8 @@ jest.mock("@/app/course/[course_id]/manage/assignments/[assignment_id]/exam/Exam
 }));
 
 import ExamScansPage from "@/app/course/[course_id]/manage/assignments/[assignment_id]/exam/scans/page";
+import { toaster } from "@/components/ui/toaster";
+import { uploadExamScanBatch } from "@/lib/exam/examClient";
 import MatchReview from "@/app/course/[course_id]/manage/assignments/[assignment_id]/exam/MatchReview";
 
 const count = (table: string) => mockQueries.filter((t) => t === table).length;
@@ -66,6 +68,9 @@ beforeEach(() => {
   visibility = "visible";
   mockQueries.length = 0;
   mockRpc.mockReset();
+  jest.mocked(uploadExamScanBatch).mockReset();
+  jest.mocked(toaster.error).mockClear();
+  jest.mocked(toaster.success).mockClear();
   mockResults.exams = () => ({ data: { id: 1, num_pages: 1 }, error: null });
   mockResults.exam_scan_batches = () => ({ data: [batch("uploaded")], error: null });
   mockResults.exam_scan_pages = () => ({ count: 1, error: null });
@@ -281,7 +286,8 @@ describe("recovery after a failed load", () => {
     mockResults.user_roles = () => ({ data: null, error: { message: "roster timeout" } });
     render(wrap(<MatchReview batchId={5} classId={7} batchStatus="review" onBatchChanged={jest.fn()} />));
     expect(await screen.findByText(/Couldn.t load the student list \(roster timeout\)/)).toBeInTheDocument();
-    const picker = screen.getAllByRole("combobox")[0];
+    const picker = screen.getByLabelText(/^Student for exam #/);
+    expect(picker).toBeDisabled();
     fireEvent.focus(picker);
     fireEvent.keyDown(picker, { key: "ArrowDown", code: "ArrowDown" });
     expect(screen.queryByRole("option", { name: "Ada Lovelace" })).not.toBeInTheDocument();
@@ -322,5 +328,53 @@ describe("recovery after a failed load", () => {
     expect(await screen.findByText("Creating submissions: 0 of 1")).toBeInTheDocument();
     expect(screen.queryByText(/Couldn.t refresh the batches/)).not.toBeInTheDocument();
     expect(mockRpc).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Ticket 17: scan page safety", () => {
+  test("an exam read error is shown with Retry, not as a missing template", async () => {
+    mockResults.exams = () => Promise.reject(new Error("Exam connection lost"));
+    render(wrap(<ExamScansPage />));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Exam connection lost");
+    expect(screen.queryByText(/No exam template yet/)).not.toBeInTheDocument();
+    mockResults.exams = () => ({ data: { id: 1, num_pages: 1 }, error: null });
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("button", { name: "Upload scans" })).toBeDisabled();
+  });
+
+  test("upload requires a PDF and valid page count, deduplicates clicks, and handles failure", async () => {
+    let reject!: (error: Error) => void;
+    jest.mocked(uploadExamScanBatch).mockImplementation(() => new Promise((_, fail) => (reject = fail)));
+    render(wrap(<ExamScansPage />));
+    const upload = await screen.findByRole("button", { name: "Upload scans" });
+    expect(upload).toBeDisabled();
+    const input = screen.getByLabelText("Scanned PDF");
+    const pages = screen.getByLabelText("Pages per exam");
+    fireEvent.change(input, { target: { files: [new File(["pdf"], "scan.pdf", { type: "application/pdf" })] } });
+    expect(upload).toBeEnabled();
+    fireEvent.change(pages, { target: { value: "1.5" } });
+    expect(upload).toBeDisabled();
+    fireEvent.change(pages, { target: { value: "1" } });
+    fireEvent.click(upload);
+    fireEvent.click(upload);
+    expect(upload).toHaveAttribute("data-loading");
+    expect(upload).toBeDisabled();
+    expect(input).toBeDisabled();
+    expect(pages).toBeDisabled();
+    expect(uploadExamScanBatch).toHaveBeenCalledTimes(1);
+    await act(async () => reject(new Error("Upload connection lost")));
+    expect(toaster.error).toHaveBeenCalledWith({ title: "Upload failed", description: "Upload connection lost" });
+    expect(toaster.success).not.toHaveBeenCalled();
+    expect(upload).toBeEnabled();
+  });
+
+  test("a rejected process request reports an error and re-enables the action", async () => {
+    mockRpc.mockRejectedValue(new Error("Process connection lost"));
+    render(wrap(<ExamScansPage />));
+    const process = await screen.findByRole("button", { name: "Process (OCR + match)" });
+    await act(async () => fireEvent.click(process));
+    expect(toaster.error).toHaveBeenCalledWith({ title: "Process failed", description: "Process connection lost" });
+    expect(toaster.success).not.toHaveBeenCalled();
+    expect(process).toBeEnabled();
   });
 });
