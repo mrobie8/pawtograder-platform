@@ -23,10 +23,12 @@ import {
   enqueueFinalize,
   loadRoster as fetchRoster,
   loadScans,
+  reassignStudent,
   setMatch,
   skipScan,
   unflagScan
 } from "@/lib/exam/scanReviewData";
+import { findDuplicate } from "@/lib/exam/scanDuplicates";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { createClient } from "@/utils/supabase/client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -45,13 +47,26 @@ export type SpotCheckRow = { id: number; examIndex: number; detectedName: string
 
 /**
  * The dialog open over the scan table: the scan image, the "Confirm all" spot-check (S4), or the
- * finalize progress dialog (S8). The duplicate warning (S6) adds its own kind here in its ticket;
+ * finalize progress dialog (S8). The duplicate warning (S6) is the fourth kind;
  * the review summary (S7) replaces the table instead of opening as a dialog.
  */
 export type ScanReviewDialog =
   | { kind: "scan"; examIndex: number; scanId: number }
   | { kind: "spotCheck"; rows: SpotCheckRow[]; error: string | null }
-  | { kind: "finalize"; submitting: boolean };
+  | { kind: "finalize"; submitting: boolean }
+  | {
+      /** The duplicate-student warning (S6): `studentName` is already confirmed on exam #`otherExamIndex`+1. */
+      kind: "duplicate";
+      scanId: number;
+      examIndex: number;
+      otherScanId: number;
+      otherExamIndex: number;
+      profileId: string;
+      studentName: string | null;
+      /** What Yes does to this exam after clearing the other: pick the student, or confirm them. */
+      then: "assign" | "confirm";
+      error: string | null;
+    };
 
 /** Which rows the table shows: one review category, or every row. */
 export type CategoryFilter = ScanCategory | "all";
@@ -86,6 +101,8 @@ export type ScanReviewActions = {
   unflag(id: number): Promise<void>;
   /** Picks a student for the scan, or clears the pick with null. */
   assignStudent(id: number, profileId: string | null): Promise<void>;
+  /** Yes in the duplicate warning: moves the student here from the other exam (F8). */
+  reassignDuplicate(): Promise<void>;
   /** Opens the spot-check listing every Confident scan. Writes nothing (F11). */
   openSpotCheck(): void;
   /**
@@ -293,6 +310,7 @@ export function useScanReview({
     confirmAllBusy ||
     queuedFrom === batchStatus ||
     dialog?.kind === "finalize" ||
+    dialog?.kind === "duplicate" ||
     !loaded ||
     scansError !== null;
   const canPickStudent = rosterLoaded && rosterError === null;
@@ -345,10 +363,33 @@ export function useScanReview({
     [reviewRows, categoryFilter]
   );
 
+  // Opens the duplicate warning when another confirmed exam holds this student; writes nothing.
+  const openDuplicateWarning = useCallback(
+    (row: ScanRow, profileId: string | null, then: "assign" | "confirm") => {
+      const other = findDuplicate(scans, row.id, profileId);
+      if (!other || !profileId) return false;
+      setDialog({
+        kind: "duplicate",
+        scanId: row.id,
+        examIndex: row.exam_index,
+        otherScanId: other.id,
+        otherExamIndex: other.exam_index,
+        profileId,
+        studentName: ctx.rosterName(profileId),
+        then,
+        error: null
+      });
+      return true;
+    },
+    [scans, ctx]
+  );
+
   const assignStudent = useCallback(
     async (id: number, profileId: string | null) => {
       const row = scans.find((r) => r.id === id);
       if (!canEditRow(row) || !canPickStudent || row.matched_profile_id === profileId) return;
+      // A student already confirmed on another exam: warn before anything changes (F7).
+      if (openDuplicateWarning(row, profileId, "assign")) return;
       await runRowAction(id, "assign", "Update failed", async () => {
         const result = await setMatch(createClient(), row, profileId);
         if (result.error !== null) {
@@ -360,7 +401,7 @@ export function useScanReview({
         await load();
       });
     },
-    [scans, load, canEditRow, canPickStudent, runRowAction]
+    [scans, load, canEditRow, canPickStudent, runRowAction, openDuplicateWarning]
   );
 
   // The prompt on screen, for cancelAcknowledgment to compare against without a stale closure.
@@ -392,6 +433,9 @@ export function useScanReview({
         return;
       }
       const profileId = row.matched_profile_id;
+      // Confirming a student another exam already holds: warn first (F7). Skips the acknowledgment
+      // prompt only until Yes; reassigning then confirms this exam as shown.
+      if (openDuplicateWarning(row, profileId, "confirm")) return;
       await runRowAction(id, "confirm", "Confirm failed", async () => {
         const result = await confirmMatch(createClient(), { ...row, matched_profile_id: profileId });
         if (result.error !== null) {
@@ -403,7 +447,7 @@ export function useScanReview({
         await load();
       });
     },
-    [scans, load, ctx, cancelAcknowledgment, canEditRow, canPickStudent, runRowAction]
+    [scans, load, ctx, cancelAcknowledgment, canEditRow, canPickStudent, runRowAction, openDuplicateWarning]
   );
 
   const flag = useCallback(
@@ -441,6 +485,41 @@ export function useScanReview({
     },
     [scans, canEditRow, runRowAction, load]
   );
+
+  // Yes in the duplicate warning (F8). The two writes are guarded but not atomic; see reassignStudent.
+  const reassignDuplicate = useCallback(async () => {
+    if (dialog?.kind !== "duplicate") return;
+    const warning = dialog;
+    const row = scans.find((r) => r.id === warning.scanId);
+    const other = scans.find((r) => r.id === warning.otherScanId);
+    if (!row || !other || row.submission_id != null || other.submission_id != null) {
+      setDialog({ ...warning, error: "These exams changed. Close this and check them again." });
+      return;
+    }
+    if (!canPickStudent || isMatchFrozen(latestBatchStatus.current)) return;
+    await runRowAction(row.id, warning.then === "confirm" ? "confirm" : "assign", "Reassign failed", async () => {
+      const supabase = createClient();
+      const result = await reassignStudent(supabase, other, () =>
+        warning.then === "confirm"
+          ? confirmMatch(supabase, { ...row, matched_profile_id: warning.profileId })
+          : setMatch(supabase, row, warning.profileId)
+      );
+      if (result.status === "nothing_changed") {
+        // Nothing was written: stay in the dialog and say so.
+        setDialog({ ...warning, error: result.error });
+        return;
+      }
+      setDialog(null);
+      setPendingAck((p) => (p?.id === row.id ? null : p));
+      if (result.status === "half_done") {
+        toaster.error({
+          title: "The student is now on neither exam",
+          description: `${warning.studentName ?? "The student"} was cleared from exam #${warning.otherExamIndex + 1}, but could not be set on exam #${warning.examIndex + 1} (${result.error}). The list was reloaded; pick the student again.`
+        });
+      }
+      await load();
+    });
+  }, [dialog, scans, canPickStudent, runRowAction, load]);
 
   // ScanPreview owns its asynchronous image load and cancels it when the dialog closes.
   const viewScan = useCallback(
@@ -661,6 +740,7 @@ export function useScanReview({
       flag,
       unflag,
       assignStudent,
+      reassignDuplicate,
       openSpotCheck,
       confirmAllConfident,
       viewScan,
@@ -678,6 +758,7 @@ export function useScanReview({
       flag,
       unflag,
       assignStudent,
+      reassignDuplicate,
       openSpotCheck,
       confirmAllConfident,
       viewScan,
