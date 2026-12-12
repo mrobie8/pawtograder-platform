@@ -8,7 +8,9 @@ import {
   confirmConfidentScans,
   confirmMatch,
   enqueueFinalize,
-  findScanPage,
+  identityViews,
+  loadScanPages,
+  loadIdentityRegions,
   loadRoster,
   loadScans,
   setMatch,
@@ -288,29 +290,44 @@ describe("finalize (C3)", () => {
 });
 
 describe("scan page (D5)", () => {
-  const pages = [{ image_path: "p1.png" }, { image_path: "p2.png" }];
-
-  it("finds the page the name region is on", async () => {
+  const name = { kind: "name", page_number: 2, x: 0.2, y: 0.1, width: 0.4, height: 0.1 };
+  const id = { ...name, kind: "student_id", page_number: 1 };
+  it("uses each identity region's own page and previews the name page", () => {
+    expect(identityViews([id, name])).toEqual([
+      { pageNumber: 2, region: name },
+      { pageNumber: 1, region: id }
+    ]);
+    expect(identityViews([id, name], true)).toEqual([{ pageNumber: 2, region: null }]);
+    expect(identityViews([id])).toEqual([{ pageNumber: 1, region: id }]);
+  });
+  it("falls back to the entire first page only without identity regions", () => {
+    expect(identityViews([{ ...name, kind: "answer" }])).toEqual([{ pageNumber: 1, region: null }]);
+    expect(identityViews([])).toEqual([{ pageNumber: 1, region: null }]);
+  });
+  it("loads identity fields for the exam and orders scan pages by page_index", async () => {
+    const pages = [{ image_path: "p1.png" }, { image_path: "p2.png" }];
+    const { client, queries } = fakeClient({
+      exam_question_regions: { data: [name] },
+      exam_scan_pages: { data: pages }
+    });
+    expect(await loadIdentityRegions(client, 5)).toEqual([name]);
+    const ordered = await loadScanPages(client, 7);
+    expect(ordered[identityViews([name], true)[0].pageNumber - 1].image_path).toBe("p2.png");
+    expect(queries[0].ops).toEqual(
+      expect.arrayContaining([
+        ["eq", "exam_id", 5],
+        ["in", "kind", ["name", "student_id"]]
+      ])
+    );
+    expect(queries[1].ops).toContainEqual(["order", "page_index"]);
+  });
+  it("does not treat query errors as absent identity fields", async () => {
     const { client } = fakeClient({
-      exam_scan_pages: { data: pages },
-      exam_question_regions: { data: { page_number: 2 } }
+      exam_question_regions: { error: { message: "regions down" } },
+      exam_scan_pages: { error: { message: "pages down" } }
     });
-    expect(await findScanPage(client, row())).toEqual({ data: "p2.png", error: null });
-  });
-
-  it("falls back to the first page when the template has no name region", async () => {
-    const { client } = fakeClient({ exam_scan_pages: { data: pages }, exam_question_regions: { data: null } });
-    expect(await findScanPage(client, row())).toEqual({ data: "p1.png", error: null });
-  });
-
-  it("says so when the scan has no pages, or a lookup fails", async () => {
-    const empty = fakeClient({ exam_scan_pages: { data: [] }, exam_question_regions: { data: null } });
-    expect(await findScanPage(empty.client, row())).toEqual({ data: null, error: "No scanned page found." });
-    const failed = fakeClient({
-      exam_scan_pages: { error: { message: "pages down" } },
-      exam_question_regions: { data: null }
-    });
-    expect(await findScanPage(failed.client, row())).toEqual({ data: null, error: "pages down" });
+    await expect(loadIdentityRegions(client, 5)).rejects.toThrow("regions down");
+    await expect(loadScanPages(client, 7)).rejects.toThrow("pages down");
   });
 
   it("signs the page in the exam-scans bucket, or returns the signing error", async () => {

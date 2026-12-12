@@ -21,11 +21,9 @@ import {
   confirmConfidentScans,
   confirmMatch,
   enqueueFinalize,
-  findScanPage,
   loadRoster as fetchRoster,
   loadScans,
   setMatch,
-  signScanPage,
   skipScan,
   unflagScan
 } from "@/lib/exam/scanReviewData";
@@ -51,7 +49,7 @@ export type SpotCheckRow = { id: number; examIndex: number; detectedName: string
  * the review summary (S7) replaces the table instead of opening as a dialog.
  */
 export type ScanReviewDialog =
-  | { kind: "scan"; examIndex: number; url: string | null; error: string | null }
+  | { kind: "scan"; examIndex: number; scanId: number }
   | { kind: "spotCheck"; rows: SpotCheckRow[]; error: string | null }
   | { kind: "finalize"; submitting: boolean };
 
@@ -89,9 +87,7 @@ export type ScanReviewActions = {
    */
   confirmAllConfident(): Promise<void>;
   /** Opens the scan image dialog for this scan. */
-  viewScan(id: number): Promise<void>;
-  /** Reports that the scan image in the open dialog failed to load. */
-  scanImageFailed(): void;
+  viewScan(id: number): void;
   /** Opens the Review Summary view (S7) in place of the scan table (SCRUM-18). */
   openSummary(): void;
   /** Closes the Review Summary view (S7) and returns to the scan table; no-op while finalizing. */
@@ -365,30 +361,15 @@ export function useScanReview({
     [scans, matchesFrozen, load]
   );
 
-  // Only the latest click may fill the dialog, and not after it was closed.
-  const scanSeq = useRef(0);
+  // ScanPreview owns its asynchronous image load and cancels it when the dialog closes.
   const viewScan = useCallback(
-    async (id: number) => {
+    (id: number) => {
       const row = scans.find((r) => r.id === id);
       if (!row || finalizeRunning.current || finalizeDialogOpen.current) return;
-      const seq = ++scanSeq.current;
-      setDialog({ kind: "scan", examIndex: row.exam_index, url: null, error: null });
-      const supabase = createClient();
-      const page = await findScanPage(supabase, row);
-      if (seq !== scanSeq.current) return;
-      if (page.error !== null) {
-        setDialog({ kind: "scan", examIndex: row.exam_index, url: null, error: page.error });
-        return;
-      }
-      const signed = await signScanPage(supabase, page.data);
-      if (seq !== scanSeq.current) return;
-      setDialog({ kind: "scan", examIndex: row.exam_index, url: signed.url, error: signed.error });
+      setDialog({ kind: "scan", examIndex: row.exam_index, scanId: id });
     },
     [scans]
   );
-  const scanImageFailed = useCallback(() => {
-    setDialog((d) => (d?.kind === "scan" ? { ...d, url: null, error: "The image did not load." } : d));
-  }, []);
   // The rows the open spot-check lists, with the stored fields its guarded update needs. Kept out of
   // the dialog state so the view never holds a confidence. Yes confirms these rows, the ones the
   // reviewer was shown, not whatever is Confident by the time Yes is pressed.
@@ -445,7 +426,6 @@ export function useScanReview({
 
   const openSummary = useCallback(() => {
     if (confirmAllRunning.current || finalizeRunning.current || finalizeDialogOpen.current) return;
-    scanSeq.current++;
     spotChecked.current = [];
     setDialog((d) => (d?.kind === "finalize" ? d : null));
     setSummaryError(null);
@@ -461,7 +441,6 @@ export function useScanReview({
   const closeDialog = useCallback(() => {
     // The spot-check stays open while its update is out, and finalize stays open until the batch settles.
     if (confirmAllRunning.current || finalizeRunning.current || finalizeDialogOpen.current) return;
-    scanSeq.current++; // a response still on its way must not reopen it
     spotChecked.current = [];
     setDialog((d) => (d?.kind === "finalize" ? d : null));
   }, []);
@@ -481,7 +460,6 @@ export function useScanReview({
     }
     finalizeRunning.current = true;
     finalizeDialogOpen.current = true;
-    scanSeq.current++;
     spotChecked.current = [];
     setFinalizeBusy(true);
     setSummaryError(null);
@@ -582,7 +560,6 @@ export function useScanReview({
       openSpotCheck,
       confirmAllConfident,
       viewScan,
-      scanImageFailed,
       openSummary,
       closeSummary,
       finalize,
@@ -600,7 +577,6 @@ export function useScanReview({
       openSpotCheck,
       confirmAllConfident,
       viewScan,
-      scanImageFailed,
       openSummary,
       closeSummary,
       finalize,

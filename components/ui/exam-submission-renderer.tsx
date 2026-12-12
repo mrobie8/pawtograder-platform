@@ -54,7 +54,15 @@ export function questionHeading(q: ExamQuestionResult): string {
  * what let a clamped crop distort again, which was half of #1073, so a crop the flex row has to
  * clamp still scales down whole and keeps its shape.
  */
-function RegionCrop({ url, region, page }: { url: string; region: NormRect; page?: ExamPageRef }) {
+export function RegionCrop({
+  url,
+  region,
+  page
+}: {
+  url: string;
+  region: NormRect;
+  page?: Pick<ExamPageRef, "width" | "height">;
+}) {
   // background-position as a percentage relative to the un-shown remainder
   const posX = region.width < 1 ? (region.x / (1 - region.width)) * 100 : 0;
   const posY = region.height < 1 ? (region.y / (1 - region.height)) * 100 : 0;

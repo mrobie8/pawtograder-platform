@@ -5,16 +5,9 @@ import { ReviewSummary } from "@/components/exam/ReviewSummary";
 import { ScanCategoryFilter } from "@/components/exam/ScanCategoryFilter";
 import { ScanTable } from "@/components/exam/ScanTable";
 import { SpotCheckDialog } from "@/components/exam/SpotCheckDialog";
-import {
-  DialogBody,
-  DialogCloseTrigger,
-  DialogContent,
-  DialogHeader,
-  DialogRoot,
-  DialogTitle
-} from "@/components/ui/dialog";
+import { ScanPreviewDialog } from "@/components/exam/ScanPreview";
 import { useScanReview } from "@/hooks/useScanReview";
-import { Button, Flex, Heading, HStack, Image, Spinner, Text, VStack } from "@chakra-ui/react";
+import { Button, Flex, Heading, HStack, Spinner, Text, VStack } from "@chakra-ui/react";
 import { useCallback, useRef } from "react";
 
 export default function MatchReview({
@@ -171,36 +164,7 @@ export default function MatchReview({
           Refresh
         </Button>
       </Flex>
-      <DialogRoot
-        open={scanDialog !== null}
-        onOpenChange={(d) => {
-          if (!d.open) actions.closeDialog();
-        }}
-        size="lg"
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Scan of exam #{(scanDialog?.examIndex ?? 0) + 1}</DialogTitle>
-          </DialogHeader>
-          <DialogCloseTrigger />
-          <DialogBody pb={4}>
-            {scanDialog?.error ? (
-              <Text color="fg.error" fontSize="sm">
-                Couldn&apos;t load the scan: {scanDialog.error}
-              </Text>
-            ) : scanDialog?.url ? (
-              <Image
-                src={scanDialog.url}
-                alt={`Scanned page of exam #${scanDialog.examIndex + 1}`}
-                maxW="100%"
-                onError={actions.scanImageFailed}
-              />
-            ) : (
-              <Spinner />
-            )}
-          </DialogBody>
-        </DialogContent>
-      </DialogRoot>
+      <ScanPreviewDialog scan={scanDialog} onClose={actions.closeDialog} />
       <SpotCheckDialog
         rows={dialog?.kind === "spotCheck" ? dialog.rows : null}
         error={dialog?.kind === "spotCheck" ? dialog.error : null}
