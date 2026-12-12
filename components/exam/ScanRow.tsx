@@ -5,6 +5,7 @@ import { namesEquivalent } from "@/lib/exam/nameAgreement";
 import { needsAcknowledgment, type CategorizeContext, type ScanReviewView } from "@/lib/exam/scanReview";
 import { Box, Button, HStack, Table, Text } from "@chakra-ui/react";
 import { createFilter, Select } from "chakra-react-select";
+import { ScanPreview } from "./ScanPreview";
 import { ScanCategoryBadge } from "./ScanCategoryBadge";
 
 export type StudentOption = { value: string; label: string };
@@ -54,13 +55,18 @@ export function ScanRow({
     >
       <Table.Cell>#{r.exam_index + 1}</Table.Cell>
       <Table.Cell>
-        <Text fontSize="xs">{r.detected_name ?? "—"}</Text>
-        <Text fontSize="xs" color="fg.muted">
-          SIS: {r.detected_sis_id ?? "—"}
-        </Text>
-        <Button size="2xs" variant="plain" px={0} onClick={() => actions.viewScan(r.id)}>
-          View scan
-        </Button>
+        <HStack wrap="wrap">
+          <ScanPreview scanId={r.id} examIndex={r.exam_index} />
+          <Box>
+            <Text fontSize="xs">{r.detected_name ?? "—"}</Text>
+            <Text fontSize="xs" color="fg.muted">
+              SIS: {r.detected_sis_id ?? "—"}
+            </Text>
+            <Button size="2xs" variant="plain" px={0} onClick={() => actions.viewScan(r.id)}>
+              View scan
+            </Button>
+          </Box>
+        </HStack>
       </Table.Cell>
       <Table.Cell>
         <ScanCategoryBadge category={r.category} />

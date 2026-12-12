@@ -163,26 +163,39 @@ export async function enqueueFinalize(supabase: Client, batchId: number): Promis
   return data ?? 0;
 }
 
-/**
- * The storage path of the page to show for a scan: the page its name was read from (a name region's
- * page_number indexes the exam's pages in page_index order, as in the worker's identity read), or the
- * first page when the template has no name region.
- */
-export async function findScanPage(supabase: Client, row: ScanRow): Promise<LoadResult<string>> {
-  const [{ data: pages, error: pagesErr }, { data: nameRegion, error: regionErr }] = await Promise.all([
-    supabase.from("exam_scan_pages").select("image_path").eq("scanned_submission_id", row.id).order("page_index"),
-    supabase
-      .from("exam_question_regions")
-      .select("page_number")
-      .eq("exam_id", row.exam_id)
-      .eq("kind", "name")
-      .limit(1)
-      .maybeSingle()
-  ]);
-  const page = pages?.[(nameRegion?.page_number ?? 1) - 1] ?? pages?.[0];
-  const loadError = pagesErr?.message ?? regionErr?.message ?? (page ? null : "No scanned page found.");
-  if (loadError || !page) return { data: null, error: loadError ?? "No scanned page found." };
-  return { data: page.image_path, error: null };
+export type IdentityRegion = Pick<
+  Database["public"]["Tables"]["exam_question_regions"]["Row"],
+  "kind" | "page_number" | "x" | "y" | "width" | "height"
+>;
+export type ScanPage = { image_path: string; width: number; height: number };
+
+export async function loadIdentityRegions(client: Client, examId: number) {
+  const { data, error } = await client
+    .from("exam_question_regions")
+    .select("kind,page_number,x,y,width,height")
+    .eq("exam_id", examId)
+    .in("kind", ["name", "student_id"])
+    .order("id");
+  if (error) throw new Error("Could not load identity regions: " + error.message);
+  return data ?? [];
+}
+
+// Region page numbers are one-based positions in this scan, not batch-wide page_index values.
+export function identityViews(regions: IdentityRegion[], fullPage = false) {
+  const name = regions.find((r) => r.kind === "name");
+  const id = regions.find((r) => r.kind === "student_id");
+  if (fullPage || (!name && !id)) return [{ pageNumber: name?.page_number ?? 1, region: null }];
+  return [name, id].flatMap((region) => (region ? [{ pageNumber: region.page_number, region }] : []));
+}
+
+export async function loadScanPages(client: Client, scanId: number): Promise<ScanPage[]> {
+  const { data, error } = await client
+    .from("exam_scan_pages")
+    .select("image_path,width,height")
+    .eq("scanned_submission_id", scanId)
+    .order("page_index");
+  if (error) throw new Error("Could not read scanned pages: " + error.message);
+  return data ?? [];
 }
 
 /** A short-lived URL for a page image in the exam-scans bucket, and the error if signing failed. */
@@ -191,5 +204,6 @@ export async function signScanPage(
   imagePath: string
 ): Promise<{ url: string | null; error: string | null }> {
   const { data, error } = await supabase.storage.from("exam-scans").createSignedUrl(imagePath, 300);
-  return { url: data?.signedUrl ?? null, error: error?.message ?? null };
+  if (error || !data?.signedUrl) return { url: null, error: error?.message || "No signed URL was returned." };
+  return { url: data.signedUrl, error: null };
 }

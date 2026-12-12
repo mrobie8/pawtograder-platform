@@ -116,7 +116,48 @@ test.describe("Scan & Match redesign: display and selection", () => {
     await expect(page.locator('tr[aria-current="true"]').filter({ visible: true })).toHaveCount(1);
   });
 
-  test.fixme("D5: shows the scan image, or an error when the image is unavailable", async () => {});
+  test("F2, D5, I6: crops, missing page, failed signing, broken image and retry", async ({ page }) => {
+    test.setTimeout(150_000);
+    await openScanMatch(page, "preview errors");
+    const row = examRow(page, 1);
+    await row.scrollIntoViewIfNeeded();
+    for (const name of ["Handwritten name", "Handwritten student ID"])
+      await expect(row.getByRole("img", { name })).toBeVisible();
+    const pages = "**/rest/v1/exam_scan_pages*";
+    const urls = "**/storage/v1/object/sign/exam-scans/**";
+    await page.route(pages, (route) => route.fulfill({ json: [] }));
+    await row.getByRole("button", { name: "View scan" }).click();
+    const dialog = page.getByRole("dialog", { name: "Scan of exam #1" });
+    const retry = dialog.getByRole("button", { name: "Retry" });
+    await expect(dialog.getByRole("alert")).toContainText("missing");
+    await page.unroute(pages);
+    await page.route(urls, (route) => route.fulfill({ status: 403, json: { message: "Unavailable" } }));
+    await retry.click();
+    await expect(dialog.getByRole("alert")).toContainText("Could not sign");
+    await page.unroute(urls);
+    await page.route(urls, (route) => (route.request().method() === "GET" ? route.abort() : route.continue()));
+    await retry.click();
+    await expect(dialog.getByRole("alert")).toContainText("image did not load");
+    await page.unroute(urls);
+    await retry.click();
+    await expect(dialog.getByRole("img", { name: "Scanned page of exam #1" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+  });
+
+  test("F2: no identity regions shows a scaled first page", async ({ page }) => {
+    test.setTimeout(150_000);
+    const { batchId, course, assignment, instructor } = await seedUploadedBatch("no identity", {
+      identityRegions: false
+    });
+    await processToReview(batchId);
+    await loginAsUser(page, instructor, course);
+    await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
+    const row = examRow(page, 1);
+    await row.scrollIntoViewIfNeeded();
+    await expect(row.getByRole("img", { name: "First page of scan" })).toBeVisible();
+    await expect(row.getByRole("img", { name: /Handwritten/ })).toHaveCount(0);
+  });
 });
 
 test.describe("Scan & Match redesign: review actions", () => {

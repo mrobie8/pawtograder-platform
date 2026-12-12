@@ -10,6 +10,7 @@ import { Badge, Box, Button, Heading, HStack, Input, Spinner, Text, VStack } fro
 import NextLink from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { identityLoader, ScanRegions } from "@/hooks/useScanImages";
 import MatchReview from "../MatchReview";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
@@ -29,6 +30,7 @@ function ExamScansPageContent() {
   const courseId = Number(course_id);
   const assignmentId = Number(assignment_id);
   const [examId, setExamId] = useState<number | null>(null);
+  const getRegions = useMemo(() => (examId === null ? null : identityLoader(examId)), [examId]);
   const [numPages, setNumPages] = useState<number>(1);
   const [pagesPerExam, setPagesPerExam] = useState<number>(1);
   const [batches, setBatches] = useState<Batch[]>([]);
@@ -225,75 +227,77 @@ function ExamScansPageContent() {
         </HStack>
       </Box>
 
-      <VStack align="stretch" gap={4}>
-        {refreshError && (
-          <Text fontSize="xs" color="fg.error">
-            Couldn&apos;t refresh the batches ({refreshError}). What you see may be out of date.
-          </Text>
-        )}
-        {batches.map((b) => {
-          const status = scanBatchStatus(b.status);
-          return (
-            <Box key={b.id} borderWidth="1px" borderRadius="md" p={3}>
-              <HStack justify="space-between" mb={2}>
-                <HStack>
-                  <Heading size="sm">Batch #{b.id}</Heading>
-                  <Badge colorPalette={status.colorPalette}>{status.label}</Badge>
-                  <Text fontSize="xs" color="fg.muted">
-                    {b.total_pages} pages · {b.pages_per_exam}/exam
-                  </Text>
-                </HStack>
-                {/* An incomplete upload cannot be processed (the RPC refuses it); it has to be uploaded again. */}
-                {(b.status === "uploaded" || (b.status === "error" && !isIncompleteUpload(b))) && (
-                  <Button
-                    size="xs"
-                    onClick={() => process(b.id)}
-                    loading={processingId === b.id}
-                    disabled={processingId !== null}
-                  >
-                    {b.status === "error" ? "Retry processing" : "Process (OCR + match)"}
-                  </Button>
-                )}
-              </HStack>
-              {/* Always mounted, so screen readers announce the first progress text, not only changes. */}
-              <HStack role="status" gap={2}>
-                {(b.status === "ocr" || b.status === "matching") && (
-                  <>
-                    <Spinner size="xs" />
-                    <Text fontSize="sm" mb={2}>
-                      {b.status === "ocr"
-                        ? `Reading pages: ${pagesRead[b.id] ?? 0} of ${b.total_pages}`
-                        : "Matching names to the roster…"}
+      <ScanRegions.Provider value={getRegions}>
+        <VStack align="stretch" gap={4}>
+          {refreshError && (
+            <Text fontSize="xs" color="fg.error">
+              Couldn&apos;t refresh the batches ({refreshError}). What you see may be out of date.
+            </Text>
+          )}
+          {batches.map((b) => {
+            const status = scanBatchStatus(b.status);
+            return (
+              <Box key={b.id} borderWidth="1px" borderRadius="md" p={3}>
+                <HStack justify="space-between" mb={2}>
+                  <HStack>
+                    <Heading size="sm">Batch #{b.id}</Heading>
+                    <Badge colorPalette={status.colorPalette}>{status.label}</Badge>
+                    <Text fontSize="xs" color="fg.muted">
+                      {b.total_pages} pages · {b.pages_per_exam}/exam
                     </Text>
-                  </>
+                  </HStack>
+                  {/* An incomplete upload cannot be processed (the RPC refuses it); it has to be uploaded again. */}
+                  {(b.status === "uploaded" || (b.status === "error" && !isIncompleteUpload(b))) && (
+                    <Button
+                      size="xs"
+                      onClick={() => process(b.id)}
+                      loading={processingId === b.id}
+                      disabled={processingId !== null}
+                    >
+                      {b.status === "error" ? "Retry processing" : "Process (OCR + match)"}
+                    </Button>
+                  )}
+                </HStack>
+                {/* Always mounted, so screen readers announce the first progress text, not only changes. */}
+                <HStack role="status" gap={2}>
+                  {(b.status === "ocr" || b.status === "matching") && (
+                    <>
+                      <Spinner size="xs" />
+                      <Text fontSize="sm" mb={2}>
+                        {b.status === "ocr"
+                          ? `Reading pages: ${pagesRead[b.id] ?? 0} of ${b.total_pages}`
+                          : "Matching names to the roster…"}
+                      </Text>
+                    </>
+                  )}
+                </HStack>
+                {b.error && (
+                  <Text fontSize="xs" color="fg.error">
+                    {b.error}
+                  </Text>
                 )}
-              </HStack>
-              {b.error && (
-                <Text fontSize="xs" color="fg.error">
-                  {b.error}
-                </Text>
-              )}
-              {b.status === "error" && (
-                <Text fontSize="sm" mb={2}>
-                  {isIncompleteUpload(b)
-                    ? "Some pages of this scan were not uploaded. Upload the PDF again as a new batch."
-                    : "Retry processing reads any pages that were not read, matches names again and returns the batch to review. Confirmed matches are kept; picks you have not confirmed may change. If exams below are confirmed but not finished, Create submissions finishes them without retrying; once the batch is complete, exams that are not confirmed can no longer be matched."}
-                </Text>
-              )}
-              {/* An errored batch keeps its matches visible, read-only (#1270). */}
-              {["review", "finalizing", "completed", "error"].includes(b.status) && (
-                <MatchReview
-                  batchId={b.id}
-                  classId={courseId}
-                  batchStatus={b.status}
-                  onBatchChanged={() => loadBatches(examId)}
-                />
-              )}
-            </Box>
-          );
-        })}
-        {batches.length === 0 && !refreshError && <Text color="fg.muted">No scan batches yet.</Text>}
-      </VStack>
+                {b.status === "error" && (
+                  <Text fontSize="sm" mb={2}>
+                    {isIncompleteUpload(b)
+                      ? "Some pages of this scan were not uploaded. Upload the PDF again as a new batch."
+                      : "Retry processing reads any pages that were not read, matches names again and returns the batch to review. Confirmed matches are kept; picks you have not confirmed may change. If exams below are confirmed but not finished, Create submissions finishes them without retrying; once the batch is complete, exams that are not confirmed can no longer be matched."}
+                  </Text>
+                )}
+                {/* An errored batch keeps its matches visible, read-only (#1270). */}
+                {["review", "finalizing", "completed", "error"].includes(b.status) && (
+                  <MatchReview
+                    batchId={b.id}
+                    classId={courseId}
+                    batchStatus={b.status}
+                    onBatchChanged={() => loadBatches(examId)}
+                  />
+                )}
+              </Box>
+            );
+          })}
+          {batches.length === 0 && !refreshError && <Text color="fg.muted">No scan batches yet.</Text>}
+        </VStack>
+      </ScanRegions.Provider>
     </VStack>
   );
 }

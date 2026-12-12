@@ -21,11 +21,9 @@ import {
   confirmConfidentScans,
   confirmMatch,
   enqueueFinalize,
-  findScanPage,
   loadRoster as fetchRoster,
   loadScans,
   setMatch,
-  signScanPage,
   skipScan
 } from "@/lib/exam/scanReviewData";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
@@ -50,7 +48,7 @@ export type SpotCheckRow = { id: number; examIndex: number; detectedName: string
  * here in their tickets.
  */
 export type ScanReviewDialog =
-  | { kind: "scan"; examIndex: number; url: string | null; error: string | null }
+  | { kind: "scan"; examIndex: number; scanId: number }
   | { kind: "spotCheck"; rows: SpotCheckRow[]; error: string | null };
 
 /** Which rows the table shows: one review category, or every row. */
@@ -87,9 +85,7 @@ export type ScanReviewActions = {
    */
   confirmAllConfident(): Promise<void>;
   /** Opens the scan image dialog for this scan. */
-  viewScan(id: number): Promise<void>;
-  /** Reports that the scan image in the open dialog failed to load. */
-  scanImageFailed(): void;
+  viewScan(id: number): void;
   /** Not implemented yet: SCRUM-18. */
   openSummary(): void;
   /** Queues submission creation for every confirmed, unfinalized scan in the batch. */
@@ -297,30 +293,13 @@ export function useScanReview({
     [scans, load]
   );
 
-  // Only the latest click may fill the dialog, and not after it was closed.
-  const scanSeq = useRef(0);
   const viewScan = useCallback(
-    async (id: number) => {
+    (id: number) => {
       const row = scans.find((r) => r.id === id);
-      if (!row) return;
-      const seq = ++scanSeq.current;
-      setDialog({ kind: "scan", examIndex: row.exam_index, url: null, error: null });
-      const supabase = createClient();
-      const page = await findScanPage(supabase, row);
-      if (seq !== scanSeq.current) return;
-      if (page.error !== null) {
-        setDialog({ kind: "scan", examIndex: row.exam_index, url: null, error: page.error });
-        return;
-      }
-      const signed = await signScanPage(supabase, page.data);
-      if (seq !== scanSeq.current) return;
-      setDialog({ kind: "scan", examIndex: row.exam_index, url: signed.url, error: signed.error });
+      if (row) setDialog({ kind: "scan", examIndex: row.exam_index, scanId: id });
     },
     [scans]
   );
-  const scanImageFailed = useCallback(() => {
-    setDialog((d) => (d?.kind === "scan" ? { ...d, url: null, error: "The image did not load." } : d));
-  }, []);
   // The rows the open spot-check lists, with the stored fields its guarded update needs. Kept out of
   // the dialog state so the view never holds a confidence. Yes confirms these rows, the ones the
   // reviewer was shown, not whatever is Confident by the time Yes is pressed.
@@ -378,7 +357,6 @@ export function useScanReview({
   const closeDialog = useCallback(() => {
     // The spot-check stays open while its update is out, so its result has somewhere to show.
     if (confirmAllRunning.current) return;
-    scanSeq.current++; // a response still on its way must not reopen it
     spotChecked.current = [];
     setDialog(null);
   }, []);
@@ -447,7 +425,6 @@ export function useScanReview({
       openSpotCheck,
       confirmAllConfident,
       viewScan,
-      scanImageFailed,
       openSummary: () => notImplemented("openSummary", "SCRUM-18"),
       finalize,
       closeDialog,
@@ -463,7 +440,6 @@ export function useScanReview({
       openSpotCheck,
       confirmAllConfident,
       viewScan,
-      scanImageFailed,
       finalize,
       closeDialog,
       refresh

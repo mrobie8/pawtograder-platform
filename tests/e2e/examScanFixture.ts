@@ -51,8 +51,9 @@ export async function seedUploadedBatch(
       { sis: "bob", name: "Bob_Jones" },
       { sis: "unknown", name: "Nobody_Here" }
     ],
+    identityRegions = true,
     extraStudents = []
-  }: { sheets?: Sheet[]; extraStudents?: string[] } = {}
+  }: { identityRegions?: boolean; sheets?: Sheet[]; extraStudents?: string[] } = {}
 ) {
   const course = await createClass({ name: `Exam scan review UI ${label}` });
   await setCourseFeature(course.id, COURSE_FEATURES.EXAMS, true);
@@ -106,8 +107,12 @@ export async function seedUploadedBatch(
     ],
     p_regions: [
       { question_client_id: "c1", kind: "answer", page_number: 1, x: 0.1, y: 0.3, width: 0.8, height: 0.2 },
-      { question_client_id: null, kind: "student_id", page_number: 1, x: 0.1, y: 0.05, width: 0.5, height: 0.06 },
-      { question_client_id: null, kind: "name", page_number: 1, x: 0.1, y: 0.12, width: 0.5, height: 0.06 }
+      ...(identityRegions
+        ? [
+            { question_client_id: null, kind: "student_id", page_number: 1, x: 0.1, y: 0.05, width: 0.5, height: 0.06 },
+            { question_client_id: null, kind: "name", page_number: 1, x: 0.1, y: 0.12, width: 0.5, height: 0.06 }
+          ]
+        : [])
     ]
   });
   expect(structErr).toBeNull();
