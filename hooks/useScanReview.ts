@@ -24,7 +24,8 @@ import {
   loadRoster as fetchRoster,
   loadScans,
   setMatch,
-  skipScan
+  skipScan,
+  unflagScan
 } from "@/lib/exam/scanReviewData";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { createClient } from "@/utils/supabase/client";
@@ -43,13 +44,14 @@ export type PendingAcknowledgment = { id: number; profileId: string; detectedNam
 export type SpotCheckRow = { id: number; examIndex: number; detectedName: string | null; studentName: string | null };
 
 /**
- * The dialog open over the scan table: the scan image, or the "Confirm all" spot-check (S4). The
- * duplicate warning (S6), review summary (S7) and finalize progress (S8) dialogs add their own kinds
- * here in their tickets.
+ * The dialog open over the scan table: the scan image, the "Confirm all" spot-check (S4), or the
+ * finalize progress dialog (S8). The duplicate warning (S6) adds its own kind here in its ticket;
+ * the review summary (S7) replaces the table instead of opening as a dialog.
  */
 export type ScanReviewDialog =
   | { kind: "scan"; examIndex: number; scanId: number }
-  | { kind: "spotCheck"; rows: SpotCheckRow[]; error: string | null };
+  | { kind: "spotCheck"; rows: SpotCheckRow[]; error: string | null }
+  | { kind: "finalize"; submitting: boolean };
 
 /** Which rows the table shows: one review category, or every row. */
 export type CategoryFilter = ScanCategory | "all";
@@ -73,7 +75,7 @@ export type ScanReviewActions = {
   cancelAcknowledgment(id: number): void;
   /** Flags the scan (stored as skipped), which leaves it out of submission creation. */
   flag(id: number): Promise<void>;
-  /** Not implemented yet: SCRUM-15. */
+  /** Removes the flag on a flagged scan, returning it to suggested or unmatched (SCRUM-15). */
   unflag(id: number): Promise<void>;
   /** Picks a student for the scan, or clears the pick with null. */
   assignStudent(id: number, profileId: string | null): Promise<void>;
@@ -86,20 +88,17 @@ export type ScanReviewActions = {
   confirmAllConfident(): Promise<void>;
   /** Opens the scan image dialog for this scan. */
   viewScan(id: number): void;
-  /** Not implemented yet: SCRUM-18. */
+  /** Opens the Review Summary view (S7) in place of the scan table (SCRUM-18). */
   openSummary(): void;
-  /** Queues submission creation for every confirmed, unfinalized scan in the batch. */
+  /** Closes the Review Summary view (S7) and returns to the scan table; no-op while finalizing. */
+  closeSummary(): void;
+  /** Queues submission creation for every confirmed, unfinalized scan in the batch (SCRUM-19). */
   finalize(): Promise<void>;
-  /** Closes the open dialog. */
+  /** Closes the open dialog (never dismisses the finalize progress dialog while finalizing). */
   closeDialog(): void;
   /** Reloads the scans and the batch, and the roster if it failed to load. */
   refresh(): void;
 };
-
-/** Throws, so a teammate's action that is wired up before it is built fails loudly instead of doing nothing. */
-function notImplemented(action: string, ticket: string): never {
-  throw new Error(`useScanReview: ${action} is not implemented yet (${ticket}).`);
-}
 
 export function useScanReview({
   batchId,
@@ -125,16 +124,68 @@ export function useScanReview({
   const [loaded, setLoaded] = useState(false);
   const [pendingAck, setPendingAck] = useState<PendingAcknowledgment | null>(null);
   const [dialog, setDialog] = useState<ScanReviewDialog | null>(null);
+  const [summaryOpen, setSummaryOpen] = useState(false);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
   const [selectedScanId, setSelectedScanId] = useState<number | null>(null);
   const [scansError, setScansError] = useState<string | null>(null);
   // A failed roster load is not an empty roster: say so, and keep retrying until it loads.
   const [rosterError, setRosterError] = useState<string | null>(null);
-  // The batch status Create was clicked in, until the page reports a different one. If the
-  // page's reload after Create fails or is superseded, batchStatus still says 'review' and Create
-  // would be offered again, queueing every row a second time.
+  // The batch status Create/Finalize was clicked in, until the page reports a different one. If the
+  // page's reload after Finalize fails or is superseded, batchStatus still says 'review' and
+  // Finalize would be offered again, queueing every row a second time (#1262).
   const [queuedFrom, setQueuedFrom] = useState<string | null>(null);
+  const queuedFromRef = useRef<string | null>(null);
+  // Synchronous refs alongside state: two clicks in one frame both see finalizeBusy as false (#1262, I9).
+  const latestBatchStatus = useRef(batchStatus);
+  latestBatchStatus.current = batchStatus;
+  const finalizeRunning = useRef(false);
+  const finalizeDialogOpen = useRef(false);
+  // Tracks an in-session finalization so S8 closes automatically on completed/error (SCRUM-19).
+  const finalizingWatch = useRef<{ startedFrom: string; sawFinalizing: boolean } | null>(null);
   useEffect(() => {
     setQueuedFrom((q) => (q !== null && q !== batchStatus ? null : q));
+    if (queuedFromRef.current !== null && queuedFromRef.current !== batchStatus) {
+      queuedFromRef.current = null;
+    }
+
+    const watch = finalizingWatch.current;
+    if (!watch) return;
+
+    if (batchStatus === "finalizing") {
+      watch.sawFinalizing = true;
+      return;
+    }
+
+    // Ignore the status finalize started from until the batch actually transitions (e.g. retrying
+    // finalize on an errored batch per #1270 before onBatchChanged reports "finalizing").
+    if (!watch.sawFinalizing && batchStatus === watch.startedFrom) return;
+
+    if (batchStatus === "completed") {
+      finalizingWatch.current = null;
+      finalizeDialogOpen.current = false;
+      setDialog((d) => (d?.kind === "finalize" ? null : d));
+      setSummaryOpen(false);
+      setSummaryError(null);
+      toaster.success({ title: "Submissions created" });
+      return;
+    }
+
+    if (batchStatus === "error") {
+      finalizingWatch.current = null;
+      finalizeDialogOpen.current = false;
+      setDialog((d) => (d?.kind === "finalize" ? null : d));
+      setSummaryOpen(true);
+      setSummaryError("Submission creation failed. Review the batch details and try again.");
+      return;
+    }
+
+    if (watch.sawFinalizing) {
+      finalizingWatch.current = null;
+      finalizeDialogOpen.current = false;
+      setDialog((d) => (d?.kind === "finalize" ? null : d));
+      setSummaryOpen(true);
+      setSummaryError("Submission creation did not complete. Check the batch status and try again.");
+    }
   }, [batchStatus]);
 
   const acknowledgmentClosed = useRef(onAcknowledgmentClosed);
@@ -281,22 +332,41 @@ export function useScanReview({
   const flag = useCallback(
     async (id: number) => {
       const row = scans.find((r) => r.id === id);
-      if (!row) return;
+      if (!row || row.submission_id != null || matchesFrozen) return;
       const result = await skipScan(createClient(), row);
       if (result.error !== null) {
         toaster.error({ title: "Skip failed", description: result.error });
         return;
       }
       if (!result.applied) toaster.error({ title: "This exam changed before it was skipped. Check it again." });
+      setPendingAck((p) => (p?.id === id ? null : p));
       await load();
     },
-    [scans, load]
+    [scans, matchesFrozen, load]
   );
 
+  const unflag = useCallback(
+    async (id: number) => {
+      const row = scans.find((r) => r.id === id);
+      if (!row || row.submission_id != null || matchesFrozen || row.match_status !== "skipped") return;
+      const result = await unflagScan(createClient(), row);
+      if (result.error !== null) {
+        toaster.error({ title: "Unflag failed", description: result.error });
+        return;
+      }
+      if (!result.applied) toaster.error({ title: "This exam changed before it was unflagged. Check it again." });
+      setPendingAck((p) => (p?.id === id ? null : p));
+      await load();
+    },
+    [scans, matchesFrozen, load]
+  );
+
+  // ScanPreview owns its asynchronous image load and cancels it when the dialog closes.
   const viewScan = useCallback(
     (id: number) => {
       const row = scans.find((r) => r.id === id);
-      if (row) setDialog({ kind: "scan", examIndex: row.exam_index, scanId: id });
+      if (!row || finalizeRunning.current || finalizeDialogOpen.current) return;
+      setDialog({ kind: "scan", examIndex: row.exam_index, scanId: id });
     },
     [scans]
   );
@@ -308,7 +378,7 @@ export function useScanReview({
   const confirmAllRunning = useRef(false);
 
   const openSpotCheck = useCallback(() => {
-    if (matchesFrozen) return;
+    if (matchesFrozen || finalizeRunning.current || finalizeDialogOpen.current) return;
     const rows = confidentScans(scans, ctx);
     if (rows.length === 0) return;
     spotChecked.current = rows;
@@ -354,36 +424,101 @@ export function useScanReview({
     }
   }, [load]);
 
-  const closeDialog = useCallback(() => {
-    // The spot-check stays open while its update is out, so its result has somewhere to show.
-    if (confirmAllRunning.current) return;
+  const openSummary = useCallback(() => {
+    if (confirmAllRunning.current || finalizeRunning.current || finalizeDialogOpen.current) return;
     spotChecked.current = [];
-    setDialog(null);
+    setDialog((d) => (d?.kind === "finalize" ? d : null));
+    setSummaryError(null);
+    setSummaryOpen(true);
   }, []);
 
+  const closeSummary = useCallback(() => {
+    if (finalizeRunning.current || finalizeDialogOpen.current) return;
+    setSummaryOpen(false);
+    setSummaryError(null);
+  }, []);
+
+  const closeDialog = useCallback(() => {
+    // The spot-check stays open while its update is out, and finalize stays open until the batch settles.
+    if (confirmAllRunning.current || finalizeRunning.current || finalizeDialogOpen.current) return;
+    spotChecked.current = [];
+    setDialog((d) => (d?.kind === "finalize" ? d : null));
+  }, []);
+
+  // Rows that are not FINALIZED, not rows without a submission id: see eligibleForSubmission.
+  const unfinalizedCount = eligibleForSubmission(scans).length;
+
   const finalize = useCallback(async () => {
+    if (
+      finalizeRunning.current ||
+      batchStatus === "finalizing" ||
+      batchStatus === "completed" ||
+      queuedFromRef.current === batchStatus ||
+      unfinalizedCount === 0
+    ) {
+      return;
+    }
+    finalizeRunning.current = true;
+    finalizeDialogOpen.current = true;
+    spotChecked.current = [];
     setFinalizeBusy(true);
+    setSummaryError(null);
+    setDialog({ kind: "finalize", submitting: true });
     try {
       const queued = await enqueueFinalize(createClient(), batchId);
-      toaster.success({ title: `Queued ${queued} submission(s) for creation` });
-      // Only a call that queued work moves the batch to 'finalizing'.
-      if (queued > 0) setQueuedFrom(batchStatus);
+      if (!mounted.current) return;
+      if (queued > 0) {
+        const currentStatus = latestBatchStatus.current;
+        if (currentStatus === "completed") {
+          finalizingWatch.current = null;
+          finalizeDialogOpen.current = false;
+          setDialog((d) => (d?.kind === "finalize" ? null : d));
+          setSummaryOpen(false);
+          setSummaryError(null);
+          toaster.success({ title: "Submissions created" });
+        } else if (currentStatus === "error" && batchStatus !== "error") {
+          finalizingWatch.current = null;
+          finalizeDialogOpen.current = false;
+          setDialog((d) => (d?.kind === "finalize" ? null : d));
+          setSummaryOpen(true);
+          setSummaryError("Submission creation failed. Review the batch details and try again.");
+        } else {
+          // Only a call that queued work moves the batch to 'finalizing'. Keep S8 open until
+          // batchStatus settles to 'completed' or 'error' (SCRUM-19).
+          queuedFromRef.current = currentStatus;
+          setQueuedFrom(currentStatus);
+          finalizingWatch.current = { startedFrom: currentStatus, sawFinalizing: currentStatus === "finalizing" };
+          setDialog({ kind: "finalize", submitting: false });
+        }
+      } else {
+        finalizingWatch.current = null;
+        finalizeDialogOpen.current = false;
+        setDialog((d) => (d?.kind === "finalize" ? null : d));
+      }
       // The RPC moved the batch to 'finalizing'. Reload here and in the parent, so the page shows
       // that and starts polling, instead of the review state it had before the click (#1262).
-      // Awaited, so Create stays disabled until the parent has seen 'finalizing'; otherwise a
+      // Awaited, so Finalize stays disabled until the parent has seen 'finalizing'; otherwise a
       // second click in that gap queues every row again.
       await load();
       await onBatchChanged();
     } catch (e) {
-      toaster.error({ title: "Finalize failed", description: getUserFacingErrorMessage(e, { role: errorRole }) });
+      if (!mounted.current) return;
+      finalizingWatch.current = null;
+      finalizeDialogOpen.current = false;
+      setDialog((d) => (d?.kind === "finalize" ? null : d));
+      setSummaryOpen(true);
+      const msg = getUserFacingErrorMessage(e, { role: errorRole });
+      setSummaryError(msg);
+      toaster.error({ title: "Finalize failed", description: msg });
       // A refusal usually means this screen is out of date, for example another grader's Retry
       // processing is running. Reload so the page shows the batch as it is now.
       await load();
       await onBatchChanged();
     } finally {
-      setFinalizeBusy(false);
+      finalizeRunning.current = false;
+      if (mounted.current) setFinalizeBusy(false);
     }
-  }, [batchId, batchStatus, load, onBatchChanged, errorRole]);
+  }, [batchId, batchStatus, unfinalizedCount, load, onBatchChanged, errorRole]);
 
   const refresh = useCallback(() => {
     // The batch too, so its badge and frozen state agree with the rows (#1262 step 5).
@@ -420,12 +555,13 @@ export function useScanReview({
       confirm,
       cancelAcknowledgment,
       flag,
-      unflag: async () => notImplemented("unflag", "SCRUM-15"),
+      unflag,
       assignStudent,
       openSpotCheck,
       confirmAllConfident,
       viewScan,
-      openSummary: () => notImplemented("openSummary", "SCRUM-18"),
+      openSummary,
+      closeSummary,
       finalize,
       closeDialog,
       refresh
@@ -436,25 +572,37 @@ export function useScanReview({
       confirm,
       cancelAcknowledgment,
       flag,
+      unflag,
       assignStudent,
       openSpotCheck,
       confirmAllConfident,
       viewScan,
+      openSummary,
+      closeSummary,
       finalize,
       closeDialog,
       refresh
     ]
   );
 
-  // Rows that are not FINALIZED, not rows without a submission id: see eligibleForSubmission.
-  const unfinalizedCount = eligibleForSubmission(scans).length;
   const confirmedCount = scans.filter((r) => r.match_status === "confirmed").length;
   const needStudentCount = scans.filter((r) => !r.matched_profile_id && r.match_status !== "skipped").length;
+  const flaggedCount = categoryCounts.flagged;
+  const createdCount = categoryCounts.created;
+  const unreviewedCount = categoryCounts.needs_attention + categoryCounts.confident;
+  // Errored batches freeze match edits (matchesFrozen) but still allow finishing confirmed,
+  // unfinalized exams without retrying (#1270). Finalizing and completed batches cannot finalize.
   const canFinalize =
-    !finalizeBusy && batchStatus !== "finalizing" && queuedFrom !== batchStatus && unfinalizedCount > 0;
+    !finalizeBusy &&
+    batchStatus !== "finalizing" &&
+    batchStatus !== "completed" &&
+    queuedFrom !== batchStatus &&
+    unfinalizedCount > 0;
 
   return {
     scans,
+    /** Every scan in the batch with its category and without confidence (unfiltered, for S7). */
+    reviewRows,
     /** The rows the table shows: the chosen category only, with categories and without confidence. */
     visibleRows,
     categoryFilter,
@@ -471,11 +619,16 @@ export function useScanReview({
     busy: { finalize: finalizeBusy, confirmAll: confirmAllBusy },
     pendingAck,
     dialog,
+    summaryOpen,
+    summaryError,
     /** The selected scan, or null when none is selected or the filter hides it. */
     selectedScanId: shownSelectedId,
     unfinalizedCount,
     confirmedCount,
     needStudentCount,
+    flaggedCount,
+    createdCount,
+    unreviewedCount,
     matchesFrozen,
     canFinalize,
     actions

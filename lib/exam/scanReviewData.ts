@@ -154,6 +154,21 @@ export async function skipScan(supabase: Client, row: ScanRow): Promise<WriteRes
 }
 
 /**
+ * Unflags a flagged (skipped) scan as it was shown (SCRUM-15), returning it to suggested when a
+ * student is still matched or unmatched otherwise. Refuses rows that already have a submission.
+ */
+export async function unflagScan(supabase: Client, row: ScanRow): Promise<WriteResult> {
+  let update = supabase
+    .from("exam_scanned_submissions")
+    .update({ match_status: row.matched_profile_id ? "suggested" : "unmatched" })
+    .eq("id", row.id)
+    .eq("match_status", "skipped")
+    .is("submission_id", null);
+  update = asShown(update, "matched_profile_id", row.matched_profile_id);
+  return writeResult(await update.select("id"));
+}
+
+/**
  * Queues submission creation for the batch's confirmed, unfinalized exams and moves the batch to
  * finalizing. Returns how many were queued. Throws the PostgREST error when the database refuses.
  */

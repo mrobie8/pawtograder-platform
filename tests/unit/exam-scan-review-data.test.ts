@@ -15,7 +15,8 @@ import {
   loadScans,
   setMatch,
   signScanPage,
-  skipScan
+  skipScan,
+  unflagScan
 } from "@/lib/exam/scanReviewData";
 import type { Database } from "@/utils/supabase/SupabaseTypes";
 import type { SupabaseClient } from "@supabase/supabase-js";
@@ -184,10 +185,43 @@ describe("guarded writes (D2)", () => {
     ]);
   });
 
+  it("unflags a flagged scan with a student back to suggested, guarded on skipped, no submission and shown student (SCRUM-15)", async () => {
+    const { client, queries } = fakeClient({ exam_scanned_submissions: { data: [{ id: 1 }] } });
+    expect(await unflagScan(client, row({ match_status: "skipped", matched_profile_id: "ada" }))).toEqual({
+      applied: true,
+      error: null
+    });
+    expect(queries[0].ops).toEqual([
+      ["update", { match_status: "suggested" }],
+      ["eq", "id", 1],
+      ["eq", "match_status", "skipped"],
+      ["is", "submission_id", null],
+      ["eq", "matched_profile_id", "ada"],
+      ["select", "id"]
+    ]);
+  });
+
+  it("unflags a flagged scan with no student back to unmatched, guarded with is null (SCRUM-15)", async () => {
+    const { client, queries } = fakeClient({ exam_scanned_submissions: { data: [{ id: 1 }] } });
+    expect(await unflagScan(client, row({ match_status: "skipped", matched_profile_id: null }))).toEqual({
+      applied: true,
+      error: null
+    });
+    expect(queries[0].ops).toEqual([
+      ["update", { match_status: "unmatched" }],
+      ["eq", "id", 1],
+      ["eq", "match_status", "skipped"],
+      ["is", "submission_id", null],
+      ["is", "matched_profile_id", null],
+      ["select", "id"]
+    ]);
+  });
+
   it.each([
     ["setMatch", (c: SupabaseClient<Database>) => setMatch(c, row(), "bob")],
     ["confirmMatch", (c: SupabaseClient<Database>) => confirmMatch(c, { ...row(), matched_profile_id: "ada" })],
-    ["skipScan", (c: SupabaseClient<Database>) => skipScan(c, row())]
+    ["skipScan", (c: SupabaseClient<Database>) => skipScan(c, row())],
+    ["unflagScan", (c: SupabaseClient<Database>) => unflagScan(c, row({ match_status: "skipped" }))]
   ])("%s reports a write that matched no row as not applied", async (_name, write) => {
     const { client } = fakeClient({ exam_scanned_submissions: { data: [] } });
     expect(await write(client)).toEqual({ applied: false, error: null });
@@ -196,7 +230,8 @@ describe("guarded writes (D2)", () => {
   it.each([
     ["setMatch", (c: SupabaseClient<Database>) => setMatch(c, row(), "bob")],
     ["confirmMatch", (c: SupabaseClient<Database>) => confirmMatch(c, { ...row(), matched_profile_id: "ada" })],
-    ["skipScan", (c: SupabaseClient<Database>) => skipScan(c, row())]
+    ["skipScan", (c: SupabaseClient<Database>) => skipScan(c, row())],
+    ["unflagScan", (c: SupabaseClient<Database>) => unflagScan(c, row({ match_status: "skipped" }))]
   ])("%s returns the error message when the write fails", async (_name, write) => {
     const { client } = fakeClient({ exam_scanned_submissions: { error: { message: "frozen" } } });
     expect(await write(client)).toEqual({ applied: false, error: "frozen" });

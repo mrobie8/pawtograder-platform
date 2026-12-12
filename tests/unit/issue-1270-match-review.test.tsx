@@ -68,7 +68,7 @@ beforeEach(() => {
 test("an unmatched exam says what to do, and the picker finds one student among 200 by typing", async () => {
   render(wrap(<MatchReview batchId={5} classId={7} batchStatus="review" onBatchChanged={jest.fn()} />));
   expect(await screen.findByText(/1 exam\(s\) need a student\. Pick one in the Student column/)).toBeInTheDocument();
-  expect(screen.getByText("Needs a student")).toBeInTheDocument();
+  expect(within(screen.getByRole("table")).getByText("Needs Attention")).toBeInTheDocument();
 
   const picker = screen.getByLabelText("Student for exam #1");
   await waitFor(() => expect(picker).not.toBeDisabled());
@@ -105,7 +105,7 @@ test("an errored batch keeps its matches on screen and offers Retry processing",
   expect(await screen.findByRole("button", { name: "Retry processing" })).toBeInTheDocument();
   expect(screen.getByText(/Confirmed matches are kept/)).toBeInTheDocument();
   const table = await screen.findByRole("table");
-  expect(within(table).getByText("confirmed")).toBeInTheDocument();
+  expect(within(table).getByText("Validated")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Create 1 submission(s)" })).toBeEnabled();
 });
 
@@ -126,7 +126,7 @@ test("an errored batch is read-only, and an incomplete upload asks for a new upl
   expect(await screen.findAllByRole("button", { name: "Retry processing" })).toHaveLength(1);
   expect(screen.getByText(/Upload the PDF again as a new batch/)).toBeInTheDocument();
   for (const picker of await screen.findAllByLabelText("Student for exam #1")) expect(picker).toBeDisabled();
-  for (const b of screen.getAllByRole("button", { name: /^(Confirm|Skip)$/ })) expect(b).toBeDisabled();
+  for (const b of screen.getAllByRole("button", { name: /^(Confirm|Flag|Unflag)$/ })) expect(b).toBeDisabled();
 });
 
 test("clearing a pick makes the exam unmatched; choosing the same student again changes nothing", async () => {
