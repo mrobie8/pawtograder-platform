@@ -263,9 +263,57 @@ test.describe("Scan & Match redesign: review actions", () => {
     await search.fill("alice");
     await expect(page.getByRole("option", { name: "Alice Smith", exact: true })).toBeVisible();
   });
-  test.fixme("F7: assigning an already-matched student shows the duplicate warning", async () => {});
-  test.fixme("F8: confirming the warning moves the student and clears the other scan", async () => {});
-  test.fixme("F9: cancelling the warning changes no assignments", async () => {});
+  /** Confirms Alice on exam #1, then picks her on exam #3: the duplicate warning opens (F7). */
+  async function pickConfirmedAliceOnExam3(page: Page, label: string) {
+    const seeded = await openWithCarol(page, label);
+    await examRow(page, 1).getByRole("button", { name: "Confirm" }).click();
+    await expect(examRow(page, 1).getByText("Validated", { exact: true })).toBeVisible({ timeout: 15_000 });
+    await pickStudent(page, 3, "Alice Smith");
+    return seeded;
+  }
+  const duplicateWarning = (page: Page) => page.getByRole("alertdialog", { name: "Student already matched" });
+  const matchedProfile = async (batchId: number, examIndex: number) => {
+    const { data } = await supabase
+      .from("exam_scanned_submissions")
+      .select("matched_profile_id")
+      .eq("batch_id", batchId)
+      .eq("exam_index", examIndex)
+      .single();
+    return data?.matched_profile_id ?? null;
+  };
+
+  test("F7: assigning an already-matched student shows the duplicate warning", async ({ page }) => {
+    test.setTimeout(150_000);
+    const { batchId } = await pickConfirmedAliceOnExam3(page, "redesign F7");
+    await expect(duplicateWarning(page)).toBeVisible();
+    await expect(duplicateWarning(page)).toContainText("exam #1");
+    // Nothing was written before the answer.
+    expect(await matchedProfile(batchId, 2)).toBeNull();
+  });
+
+  test("F8: confirming the warning moves the student and clears the other scan", async ({ page }) => {
+    test.setTimeout(150_000);
+    const { batchId, alice } = await pickConfirmedAliceOnExam3(page, "redesign F8");
+    await expect(duplicateWarning(page)).toBeVisible();
+    // Yes has focus, so Enter answers it.
+    await page.keyboard.press("Enter");
+    await expect(duplicateWarning(page)).toBeHidden();
+    await expect(examRow(page, 1).getByLabel("Student for exam #1", { exact: true })).toContainText("Select student");
+    await expect(examRow(page, 3)).toContainText("Alice Smith");
+    expect(await matchedProfile(batchId, 0)).toBeNull();
+    expect(await matchedProfile(batchId, 2)).toBe(alice.private_profile_id);
+  });
+
+  test("F9: cancelling the warning changes no assignments", async ({ page }) => {
+    test.setTimeout(150_000);
+    const { batchId, alice } = await pickConfirmedAliceOnExam3(page, "redesign F9");
+    await expect(duplicateWarning(page)).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(duplicateWarning(page)).toBeHidden();
+    await expect(examRow(page, 1).getByText("Validated", { exact: true })).toBeVisible();
+    expect(await matchedProfile(batchId, 0)).toBe(alice.private_profile_id);
+    expect(await matchedProfile(batchId, 2)).toBeNull();
+  });
   test("F10: flagging a scan moves it to Flagged and excludes it from submission creation", async ({ page }) => {
     test.setTimeout(180_000);
     const { course, instructor, assignment, batchId } = await seedUploadedBatch("redesign F10");

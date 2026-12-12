@@ -88,6 +88,37 @@ export async function setMatch(supabase: Client, row: ScanRow, profileId: string
   return writeResult(await update.select("id"));
 }
 
+/** How far a reassignment got, so the caller can tell "nothing changed" from "student on neither scan". */
+export type ReassignResult =
+  | { status: "done" }
+  | { status: "nothing_changed"; error: string }
+  | { status: "half_done"; error: string };
+
+/**
+ * Moves a student from one confirmed scan to another (SCRUM-16): clears the other scan's student
+ * first, then sets this one. Two client writes, each guarded by what the reviewer was shown, and not
+ * atomic: if the second fails after the first succeeded the student is on neither scan ("half_done").
+ * The backend refuses to finalize a batch with two confirmed scans for one student, so the order
+ * never lets a duplicate through. `finish` is the second write: the pick (setMatch) or the confirm.
+ */
+export async function reassignStudent(
+  supabase: Client,
+  other: ScanRow,
+  finish: () => Promise<WriteResult>
+): Promise<ReassignResult> {
+  const cleared = await setMatch(supabase, other, null);
+  if (cleared.error !== null) return { status: "nothing_changed", error: cleared.error };
+  if (!cleared.applied) return { status: "nothing_changed", error: "The other exam changed. Check it again." };
+  try {
+    const result = await finish();
+    if (result.error !== null) return { status: "half_done", error: result.error };
+    if (!result.applied) return { status: "half_done", error: "This exam changed while you were choosing." };
+  } catch (e) {
+    return { status: "half_done", error: e instanceof Error ? e.message : String(e) };
+  }
+  return { status: "done" };
+}
+
 /**
  * Confirms the scan's student. Conditional on the student, and the name and SIS id read from the
  * paper, which decided whether an acknowledgment was needed; the worker can rewrite those on an

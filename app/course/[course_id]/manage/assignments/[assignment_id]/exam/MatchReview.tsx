@@ -1,5 +1,6 @@
 "use client";
 
+import { DuplicateStudentDialog } from "@/components/exam/DuplicateStudentDialog";
 import { FinalizeProgressDialog } from "@/components/exam/FinalizeProgressDialog";
 import { ReviewSummary } from "@/components/exam/ReviewSummary";
 import { ScanCategoryFilter } from "@/components/exam/ScanCategoryFilter";
@@ -202,6 +203,12 @@ export default function MatchReview({
         confirmDisabled={bulkDisabled}
         onConfirm={() => void actions.confirmAllConfident()}
         onCancel={actions.closeDialog}
+      />
+      <DuplicateStudentDialog
+        warning={dialog?.kind === "duplicate" ? dialog : null}
+        busy={Object.keys(busy.rows).length > 0}
+        onYes={() => void actions.reassignDuplicate()}
+        onNo={actions.closeDialog}
       />
       <FinalizeProgressDialog
         open={finalizeDialog !== null}
