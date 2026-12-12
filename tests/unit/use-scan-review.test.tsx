@@ -8,43 +8,99 @@ import path from "path";
 import { act, renderHook, waitFor } from "@testing-library/react";
 
 // One scan in each of three categories: #1 Needs Attention, #2 Validated, #3 Flagged.
-const mockStatuses = ["unmatched", "confirmed", "skipped"];
-const mockRows = [1, 2, 3].map((id) => ({
-  id,
-  exam_id: 10,
-  exam_index: id - 1,
-  detected_name: null,
-  detected_sis_id: null,
-  matched_profile_id: id === 1 ? null : `student-${id}`,
-  match_confidence: id === 1 ? null : 1,
-  match_status: mockStatuses[id - 1],
-  submission_id: null,
-  finalized_at: null
-}));
+type MockRow = {
+  id: number;
+  exam_id: number;
+  exam_index: number;
+  detected_name: string | null;
+  detected_sis_id: string | null;
+  matched_profile_id: string | null;
+  match_confidence: number | null;
+  match_status: string;
+  submission_id: number | null;
+  finalized_at: string | null;
+};
+
+type Op = [string, ...unknown[]];
+type QueryResult = { data: unknown; error: { message: string } | null };
+
+function defaultRows(): MockRow[] {
+  const mockStatuses = ["unmatched", "confirmed", "skipped"];
+  return [1, 2, 3].map((id) => ({
+    id,
+    exam_id: 10,
+    exam_index: id - 1,
+    detected_name: null,
+    detected_sis_id: null,
+    matched_profile_id: id === 1 ? null : `student-${id}`,
+    match_confidence: id === 1 ? null : 1,
+    match_status: mockStatuses[id - 1],
+    submission_id: null,
+    finalized_at: null
+  }));
+}
+
+let mockRows: MockRow[] = defaultRows();
+let mockRoster: unknown[] = [];
+const mockWrites: Op[][] = [];
+let mockWriteResult: () => Promise<QueryResult> = async () => ({ data: [{ id: 1 }], error: null });
+const mockRpc = jest.fn();
 
 function mockChain(table: string) {
+  const ops: Op[] = [];
   const chain: Record<string, unknown> = {};
-  for (const method of ["select", "eq", "in", "is", "order", "update", "limit", "maybeSingle"])
-    chain[method] = () => chain;
+  for (const method of ["select", "eq", "in", "is", "or", "order", "update", "limit", "maybeSingle"])
+    chain[method] = (...args: unknown[]) => {
+      ops.push([method, ...args]);
+      return chain;
+    };
   // A fresh copy per request, as Supabase returns: the hook must see a change to mockRows on reload.
-  chain.then = (resolve: (r: unknown) => unknown) =>
-    resolve({ data: table === "user_roles" ? [] : mockRows.map((row) => ({ ...row })), error: null });
+  chain.then = (resolve: (r: unknown) => unknown, reject: (e: unknown) => unknown) => {
+    if (ops.some(([m]) => m === "update")) {
+      mockWrites.push(ops);
+      return mockWriteResult().then(resolve, reject);
+    }
+    const data = table === "user_roles" ? mockRoster : mockRows.map((row) => ({ ...row }));
+    return Promise.resolve({ data, error: null }).then(resolve, reject);
+  };
   return chain;
 }
 
 jest.mock("@/utils/supabase/client", () => ({
-  createClient: () => ({ from: (table: string) => mockChain(table), rpc: jest.fn() })
+  createClient: () => ({
+    from: (table: string) => mockChain(table),
+    rpc: (...args: unknown[]) => mockRpc(...args),
+    storage: {
+      from: () => ({
+        createSignedUrl: jest.fn(async () => ({ data: { signedUrl: "https://signed" }, error: null }))
+      })
+    }
+  })
 }));
 jest.mock("@/components/ui/toaster", () => ({ toaster: { success: jest.fn(), error: jest.fn() } }));
 jest.mock("@/hooks/useStaffErrorRole", () => ({ useStaffErrorRole: () => "instructor" }));
 
+import { toaster } from "@/components/ui/toaster";
 import { useScanReview } from "@/hooks/useScanReview";
 
-async function renderLoaded() {
-  const hook = renderHook(() =>
-    useScanReview({ batchId: 5, classId: 7, batchStatus: "review", onBatchChanged: jest.fn() })
+const mockToaster = toaster as unknown as { success: jest.Mock; error: jest.Mock };
+
+beforeEach(() => {
+  mockRows = defaultRows();
+  mockRoster = [];
+  mockWrites.length = 0;
+  mockWriteResult = async () => ({ data: [{ id: 1 }], error: null });
+  mockRpc.mockReset();
+  mockToaster.success.mockReset();
+  mockToaster.error.mockReset();
+});
+
+async function renderLoaded(batchStatus = "review", onBatchChanged: () => Promise<void> | void = jest.fn()) {
+  const hook = renderHook(
+    ({ status }: { status: string }) => useScanReview({ batchId: 5, classId: 7, batchStatus: status, onBatchChanged }),
+    { initialProps: { status: batchStatus } }
   );
-  await waitFor(() => expect(hook.result.current.scans).toHaveLength(3));
+  await waitFor(() => expect(hook.result.current.scans).toHaveLength(mockRows.length));
   return hook;
 }
 
@@ -164,11 +220,359 @@ describe("Confirm all (SCRUM-17)", () => {
   });
 });
 
-describe("actions built in other tickets", () => {
-  it("fail loudly instead of doing nothing until they are built", async () => {
+describe("Flag and Unflag (SCRUM-15)", () => {
+  it("flags an eligible scan and reloads, refusing created rows and frozen batches", async () => {
+    mockRows = [
+      ...defaultRows(),
+      {
+        id: 4,
+        exam_id: 10,
+        exam_index: 3,
+        detected_name: "Done",
+        detected_sis_id: null,
+        matched_profile_id: "student-4",
+        match_confidence: 1,
+        match_status: "confirmed",
+        submission_id: 99,
+        finalized_at: "2026-12-10T00:00:00Z"
+      }
+    ];
+    const { result, rerender } = await renderLoaded();
+    await act(() => result.current.actions.flag(4));
+    expect(mockWrites).toHaveLength(0);
+
+    await act(() => result.current.actions.flag(1));
+    expect(mockWrites).toHaveLength(1);
+    expect(mockWrites[0]).toEqual(
+      expect.arrayContaining([
+        ["update", { match_status: "skipped" }],
+        ["eq", "id", 1]
+      ])
+    );
+
+    await act(async () => {
+      rerender({ status: "finalizing" });
+    });
+    await act(() => result.current.actions.flag(2));
+    expect(mockWrites).toHaveLength(1);
+  });
+
+  it("unflags a flagged scan with a student to suggested and without a student to unmatched", async () => {
+    mockRows = [
+      ...defaultRows(),
+      {
+        id: 4,
+        exam_id: 10,
+        exam_index: 3,
+        detected_name: null,
+        detected_sis_id: null,
+        matched_profile_id: null,
+        match_confidence: null,
+        match_status: "skipped",
+        submission_id: null,
+        finalized_at: null
+      }
+    ];
     const { result } = await renderLoaded();
-    await expect(result.current.actions.unflag(1)).rejects.toThrow("SCRUM-15");
-    expect(() => result.current.actions.openSummary()).toThrow("SCRUM-18");
+    await act(() => result.current.actions.unflag(3));
+    expect(mockWrites[0]).toEqual([
+      ["update", { match_status: "suggested" }],
+      ["eq", "id", 3],
+      ["eq", "match_status", "skipped"],
+      ["is", "submission_id", null],
+      ["eq", "matched_profile_id", "student-3"],
+      ["select", "id"]
+    ]);
+
+    await act(() => result.current.actions.unflag(4));
+    expect(mockWrites[1]).toEqual([
+      ["update", { match_status: "unmatched" }],
+      ["eq", "id", 4],
+      ["eq", "match_status", "skipped"],
+      ["is", "submission_id", null],
+      ["is", "matched_profile_id", null],
+      ["select", "id"]
+    ]);
+  });
+
+  it("refuses unflag on non-flagged rows, created rows, unknown ids and frozen batches", async () => {
+    mockRows = [
+      ...defaultRows(),
+      {
+        id: 4,
+        exam_id: 10,
+        exam_index: 3,
+        detected_name: null,
+        detected_sis_id: null,
+        matched_profile_id: "student-4",
+        match_confidence: 1,
+        match_status: "skipped",
+        submission_id: 77,
+        finalized_at: null
+      }
+    ];
+    const { result, rerender } = await renderLoaded();
+    await act(() => result.current.actions.unflag(999));
+    await act(() => result.current.actions.unflag(1));
+    await act(() => result.current.actions.unflag(2));
+    await act(() => result.current.actions.unflag(4));
+    expect(mockWrites).toHaveLength(0);
+
+    for (const status of ["finalizing", "completed", "error"]) {
+      await act(async () => {
+        rerender({ status });
+      });
+      await act(() => result.current.actions.unflag(3));
+    }
+    expect(mockWrites).toHaveLength(0);
+  });
+
+  it("reports unflag errors and stale conflicts, clearing any pending acknowledgment on that row", async () => {
+    mockRoster = [{ private_profile_id: "student-3", profiles: { name: "Ada Lovelace" }, users: null }];
+    const { result } = await renderLoaded();
+    // Open a Confirm anyway prompt on flagged row #3 (detected_name is null vs roster name).
+    await act(() => result.current.actions.confirm(3));
+    expect(result.current.pendingAck?.id).toBe(3);
+
+    mockWriteResult = async () => ({ data: null, error: { message: "frozen" } });
+    await act(() => result.current.actions.unflag(3));
+    expect(mockToaster.error).toHaveBeenCalledWith({ title: "Unflag failed", description: "frozen" });
+
+    mockToaster.error.mockReset();
+    mockWriteResult = async () => ({ data: [], error: null });
+    await act(() => result.current.actions.unflag(3));
+    expect(mockToaster.error).toHaveBeenCalledWith({
+      title: "This exam changed before it was unflagged. Check it again."
+    });
+    expect(result.current.pendingAck).toBeNull();
+  });
+});
+
+describe("Review Summary S7 (SCRUM-18)", () => {
+  it("exposes unfiltered reviewRows without confidence and accurate summary counts", async () => {
+    mockRows = [
+      ...defaultRows(),
+      {
+        id: 4,
+        exam_id: 10,
+        exam_index: 3,
+        detected_name: "Ada Lovelace",
+        detected_sis_id: "001",
+        matched_profile_id: "ada",
+        match_confidence: 1,
+        match_status: "confirmed",
+        submission_id: 88,
+        finalized_at: "2026-12-10T00:00:00Z"
+      }
+    ];
+    const { result } = await renderLoaded();
+    act(() => result.current.actions.setCategoryFilter("flagged"));
+    expect(result.current.visibleRows.map((r) => r.id)).toEqual([3]);
+    expect(result.current.reviewRows.map((r) => r.id)).toEqual([1, 2, 3, 4]);
+    for (const r of result.current.reviewRows) expect(r).not.toHaveProperty("match_confidence");
+    expect(result.current.unfinalizedCount).toBe(1);
+    expect(result.current.flaggedCount).toBe(1);
+    expect(result.current.createdCount).toBe(1);
+    expect(result.current.unreviewedCount).toBe(1);
+  });
+
+  it("opens and closes S7, closing non-finalize dialogs on open and clearing summaryError", async () => {
+    mockRoster = [{ private_profile_id: "ada", profiles: { name: "Ada Lovelace" }, users: null }];
+    mockRows = [
+      {
+        ...defaultRows()[0],
+        detected_name: "Ada Lovelace",
+        matched_profile_id: "ada",
+        match_confidence: 1,
+        match_status: "suggested"
+      },
+      defaultRows()[1]
+    ];
+    const { result } = await renderLoaded();
+    await waitFor(() => expect(result.current.confidentCount).toBe(1));
+    act(() => result.current.actions.openSpotCheck());
+    expect(result.current.dialog?.kind).toBe("spotCheck");
+
+    act(() => result.current.actions.openSummary());
+    expect(result.current.summaryOpen).toBe(true);
+    expect(result.current.summaryError).toBeNull();
+    expect(result.current.dialog).toBeNull();
+
+    act(() => result.current.actions.closeSummary());
+    expect(result.current.summaryOpen).toBe(false);
+    expect(result.current.summaryError).toBeNull();
+  });
+
+  it("allows finalizing from review and error (#1270), and disables finalizing on finalizing, completed or 0 eligible", async () => {
+    const { result, rerender } = await renderLoaded("review");
+    expect(result.current.canFinalize).toBe(true);
+
+    await act(async () => {
+      rerender({ status: "error" });
+    });
+    expect(result.current.matchesFrozen).toBe(true);
+    expect(result.current.canFinalize).toBe(true);
+
+    await act(async () => {
+      rerender({ status: "finalizing" });
+    });
+    expect(result.current.canFinalize).toBe(false);
+
+    await act(async () => {
+      rerender({ status: "completed" });
+    });
+    expect(result.current.canFinalize).toBe(false);
+
+    mockRows = mockRows.map((r) => ({ ...r, match_status: "unmatched" }));
+    await act(async () => {
+      rerender({ status: "review" });
+    });
+    await waitFor(() => expect(result.current.unfinalizedCount).toBe(0));
+    expect(result.current.canFinalize).toBe(false);
+  });
+});
+
+describe("Finalize Progress Dialog S8 (SCRUM-19)", () => {
+  it("opens S8, blocks double-clicks and dismissal while running, and closes S8 + S7 on completed", async () => {
+    let settleRpc!: (r: { data: number; error: null }) => void;
+    mockRpc.mockImplementation(() => new Promise((resolve) => (settleRpc = resolve)));
+    const onBatchChanged = jest.fn();
+    const { result, rerender } = await renderLoaded("review", onBatchChanged);
+
+    act(() => result.current.actions.openSummary());
+    expect(result.current.summaryOpen).toBe(true);
+
+    // Rapid double-click before React re-renders: synchronous ref ensures only one RPC call (#1262, I9).
+    let p1!: Promise<void>;
+    let p2!: Promise<void>;
+    act(() => {
+      p1 = result.current.actions.finalize();
+      p2 = result.current.actions.finalize();
+    });
+    expect(mockRpc).toHaveBeenCalledTimes(1);
+    expect(mockRpc).toHaveBeenCalledWith("enqueue_exam_finalize", { p_batch_id: 5 });
+    expect(result.current.dialog).toEqual({ kind: "finalize", submitting: true });
+    expect(result.current.busy.finalize).toBe(true);
+
+    // Cannot dismiss S8 or S7 while submitting.
+    act(() => result.current.actions.closeDialog());
+    act(() => result.current.actions.closeSummary());
+    expect(result.current.dialog).toEqual({ kind: "finalize", submitting: true });
+    expect(result.current.summaryOpen).toBe(true);
+
+    await act(async () => {
+      settleRpc({ data: 1, error: null });
+      await Promise.all([p1, p2]);
+    });
+    expect(onBatchChanged).toHaveBeenCalledTimes(1);
+    expect(result.current.dialog).toEqual({ kind: "finalize", submitting: false });
+    expect(result.current.busy.finalize).toBe(false);
+    // No premature "Submissions created" while still finalizing.
+    expect(mockToaster.success).not.toHaveBeenCalled();
+
+    // Still non-dismissible while waiting for batch to finish.
+    act(() => result.current.actions.closeDialog());
+    act(() => result.current.actions.closeSummary());
+    expect(result.current.dialog).toEqual({ kind: "finalize", submitting: false });
+    expect(result.current.summaryOpen).toBe(true);
+
+    await act(async () => {
+      rerender({ status: "finalizing" });
+    });
+    expect(result.current.dialog).toEqual({ kind: "finalize", submitting: false });
+
+    await act(async () => {
+      rerender({ status: "completed" });
+    });
+    await waitFor(() => expect(result.current.dialog).toBeNull());
+    expect(result.current.summaryOpen).toBe(false);
+    expect(result.current.summaryError).toBeNull();
+    expect(mockToaster.success).toHaveBeenCalledWith({ title: "Submissions created" });
+  });
+
+  it("closes S8 and returns to S7 with an error when batchStatus transitions to error (I10)", async () => {
+    mockRpc.mockResolvedValue({ data: 1, error: null });
+    const { result, rerender } = await renderLoaded("review");
+    act(() => result.current.actions.openSummary());
+
+    await act(() => result.current.actions.finalize());
+    expect(result.current.dialog).toEqual({ kind: "finalize", submitting: false });
+    // Stays disabled in the same status until batchStatus moves on (#1262).
+    expect(result.current.canFinalize).toBe(false);
+
+    await act(async () => {
+      rerender({ status: "finalizing" });
+    });
+    await act(async () => {
+      rerender({ status: "error" });
+    });
+    await waitFor(() => expect(result.current.dialog).toBeNull());
+    expect(result.current.summaryOpen).toBe(true);
+    expect(result.current.summaryError).toMatch(/failed/i);
+    expect(mockToaster.success).not.toHaveBeenCalled();
+
+    // Once S8 closed on error, Back to review works again.
+    act(() => result.current.actions.closeSummary());
+    expect(result.current.summaryOpen).toBe(false);
+    expect(result.current.summaryError).toBeNull();
+  });
+
+  it("supports retrying finalize from an errored batch without prematurely re-triggering error (#1270)", async () => {
+    mockRpc.mockResolvedValue({ data: 1, error: null });
+    const { result, rerender } = await renderLoaded("error");
+    act(() => result.current.actions.openSummary());
+
+    await act(() => result.current.actions.finalize());
+    expect(result.current.dialog).toEqual({ kind: "finalize", submitting: false });
+    expect(result.current.summaryError).toBeNull();
+
+    await act(async () => {
+      rerender({ status: "finalizing" });
+    });
+    expect(result.current.dialog).toEqual({ kind: "finalize", submitting: false });
+
+    await act(async () => {
+      rerender({ status: "completed" });
+    });
+    await waitFor(() => expect(result.current.dialog).toBeNull());
+    expect(result.current.summaryOpen).toBe(false);
+    expect(mockToaster.success).toHaveBeenCalledWith({ title: "Submissions created" });
+  });
+
+  it("closes S8, returns to S7 with descriptive error, toasts Finalize failed and reloads on RPC error (I10)", async () => {
+    mockRpc.mockResolvedValue({ data: null, error: { message: "duplicate confirmed student" } });
+    const onBatchChanged = jest.fn();
+    const { result } = await renderLoaded("review", onBatchChanged);
+
+    await act(() => result.current.actions.finalize());
+    expect(result.current.dialog).toBeNull();
+    expect(result.current.summaryOpen).toBe(true);
+    expect(result.current.summaryError).toBeTruthy();
+    expect(mockToaster.error).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Finalize failed", description: result.current.summaryError })
+    );
+    expect(mockToaster.success).not.toHaveBeenCalled();
+    expect(onBatchChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes S8 without a success toast when enqueue_exam_finalize returns 0", async () => {
+    mockRpc.mockResolvedValue({ data: 0, error: null });
+    const onBatchChanged = jest.fn();
+    const { result } = await renderLoaded("review", onBatchChanged);
+    act(() => result.current.actions.openSummary());
+
+    await act(() => result.current.actions.finalize());
+    expect(result.current.dialog).toBeNull();
+    expect(mockToaster.success).not.toHaveBeenCalled();
+    expect(onBatchChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it("stays coherent on S3 when initially loaded in finalizing state (#1262)", async () => {
+    const { result } = await renderLoaded("finalizing");
+    expect(result.current.summaryOpen).toBe(false);
+    expect(result.current.dialog).toBeNull();
+    expect(result.current.matchesFrozen).toBe(true);
+    expect(result.current.canFinalize).toBe(false);
   });
 });
 

@@ -138,9 +138,15 @@ export function ScanRow({
             >
               Confirm
             </Button>
-            <Button size="xs" variant="ghost" onClick={() => actions.flag(r.id)} disabled={locked}>
-              Skip
-            </Button>
+            {r.category === "flagged" ? (
+              <Button size="xs" variant="ghost" onClick={() => actions.unflag(r.id)} disabled={locked}>
+                Unflag
+              </Button>
+            ) : (
+              <Button size="xs" variant="ghost" onClick={() => actions.flag(r.id)} disabled={locked}>
+                Flag
+              </Button>
+            )}
           </HStack>
         )}
       </Table.Cell>

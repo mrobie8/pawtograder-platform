@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { processToReview, seedUploadedBatch } from "./examScanFixture";
+import { batchStatus, processToReview, runExamWorker, seedUploadedBatch } from "./examScanFixture";
 import { loginAsUser, supabase } from "./TestingUtils";
 
 /**
@@ -14,6 +14,29 @@ function examRow(page: Page, n: number) {
     .locator("tr")
     .filter({ visible: true })
     .filter({ has: page.getByRole("cell", { name: `#${n}`, exact: true }) });
+}
+
+/** Chooses a student in exam #n's picker by typing part of the name and pressing Enter. */
+async function pickStudent(page: Page, n: number, name: string) {
+  const picker = page.getByLabel(`Student for exam #${n}`).filter({ visible: true });
+  await picker.click();
+  await picker.pressSequentially(name.slice(0, 4));
+  await expect(page.getByRole("option", { name, exact: true })).toBeVisible();
+  await page.keyboard.press("Enter");
+}
+
+function summaryRegion(page: Page) {
+  return page.getByRole("region", { name: "Review summary" }).filter({ visible: true });
+}
+
+function summaryRow(page: Page, n: number) {
+  return summaryRegion(page)
+    .locator("tr")
+    .filter({ has: page.getByRole("cell", { name: `#${n}`, exact: true }) });
+}
+
+function finalizeDialog(page: Page) {
+  return page.getByRole("alertdialog", { name: "Creating submissions" });
 }
 
 /**
@@ -80,7 +103,7 @@ test.describe("Scan & Match redesign: display and selection", () => {
     await row.getByRole("cell", { name: "#3", exact: true }).click();
     await expect(row).toHaveAttribute("aria-current", "true");
     await expect(row).toContainText("Nobody Here");
-    for (const name of ["View scan", "Confirm", "Skip"]) await expect(row.getByRole("button", { name })).toBeVisible();
+    for (const name of ["View scan", "Confirm", "Flag"]) await expect(row.getByRole("button", { name })).toBeVisible();
   });
 
   test("I1: shows scans in Needs Attention, Confident, Validated, and Flagged categories", async ({ page }) => {
@@ -126,8 +149,121 @@ test.describe("Scan & Match redesign: review actions", () => {
   test.fixme("F7: assigning an already-matched student shows the duplicate warning", async () => {});
   test.fixme("F8: confirming the warning moves the student and clears the other scan", async () => {});
   test.fixme("F9: cancelling the warning changes no assignments", async () => {});
-  test.fixme("F10: flagging a scan moves it to Flagged and excludes it from submission creation", async () => {});
-  test.fixme("D2: confirm, change, and flag decisions persist after a page refresh", async () => {});
+  test("F10: flagging a scan moves it to Flagged and excludes it from submission creation", async ({ page }) => {
+    test.setTimeout(180_000);
+    const { course, instructor, assignment, batchId } = await seedUploadedBatch("redesign F10");
+    await processToReview(batchId);
+    await loginAsUser(page, instructor, course);
+    await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
+    await expect(examRow(page, 1).getByText("Confident", { exact: true })).toBeVisible({ timeout: 15_000 });
+    const counter = page.getByRole("status").filter({ hasText: "reviewed" }).filter({ visible: true });
+
+    // Confirm Alice (#1), then flag Bob (#2, suggested) and verify Flagged + Unflag round-trip.
+    await examRow(page, 1).getByRole("button", { name: "Confirm" }).click();
+    await expect(examRow(page, 1).getByText("Validated", { exact: true })).toBeVisible();
+    await expect(counter).toContainText("1 of 3 reviewed");
+
+    await examRow(page, 2).getByRole("button", { name: "Flag" }).click();
+    await expect(examRow(page, 2).getByText("Flagged", { exact: true })).toBeVisible();
+    await expect(examRow(page, 2).getByRole("button", { name: "Unflag" })).toBeVisible();
+    await expect(counter).toContainText("2 of 3 reviewed");
+    await expect(page.getByRole("button", { name: "Create 1 submission(s)" })).toBeEnabled();
+
+    // Unflagging a scan that has a matched student returns it to suggested (Confident).
+    await examRow(page, 2).getByRole("button", { name: "Unflag" }).click();
+    await expect(examRow(page, 2).getByText("Confident", { exact: true })).toBeVisible();
+    await expect(examRow(page, 2).getByRole("button", { name: "Flag" })).toBeVisible();
+    await expect(counter).toContainText("1 of 3 reviewed");
+    expect(await matchStatuses(batchId)).toEqual(["confirmed", "suggested", "unmatched"]);
+
+    // Unflagging a scan without a student returns it to unmatched (Needs Attention).
+    await examRow(page, 3).getByRole("button", { name: "Flag" }).click();
+    await expect(examRow(page, 3).getByText("Flagged", { exact: true })).toBeVisible();
+    await examRow(page, 3).getByRole("button", { name: "Unflag" }).click();
+    await expect(examRow(page, 3).getByText("Needs Attention", { exact: true })).toBeVisible();
+    expect(await matchStatuses(batchId)).toEqual(["confirmed", "suggested", "unmatched"]);
+
+    // Flag Bob (#2) again and finalize: only Alice (#1) gets a submission; Flagged #2 is excluded.
+    await examRow(page, 2).getByRole("button", { name: "Flag" }).click();
+    await expect(examRow(page, 2).getByText("Flagged", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Create 1 submission(s)" }).click();
+    await summaryRegion(page).getByRole("button", { name: "Finalize 1 submission(s)" }).click();
+
+    await expect
+      .poll(
+        async () => {
+          await runExamWorker();
+          return batchStatus(batchId);
+        },
+        { timeout: 90_000, intervals: [1000, 2000, 3000] }
+      )
+      .toBe("completed");
+
+    await expect(examRow(page, 1).getByText("Created", { exact: true })).toBeVisible({ timeout: 15_000 });
+    await expect(examRow(page, 2).getByText("Flagged", { exact: true })).toBeVisible();
+    const { data: rows } = await supabase
+      .from("exam_scanned_submissions")
+      .select("exam_index, match_status, submission_id")
+      .eq("batch_id", batchId)
+      .order("exam_index");
+    expect(rows?.[0]).toMatchObject({ exam_index: 0, match_status: "confirmed" });
+    expect(rows?.[0]?.submission_id).not.toBeNull();
+    expect(rows?.[1]).toMatchObject({ exam_index: 1, match_status: "skipped", submission_id: null });
+  });
+
+  test("D2: confirm, change, and flag decisions persist after a page refresh", async ({ page }) => {
+    test.setTimeout(150_000);
+    const { course, instructor, extras, assignment, batchId } = await seedUploadedBatch("redesign D2", {
+      sheets: [
+        { sis: "alice", name: "Alice_Smith" },
+        { sis: "bob", name: "Bob_Jones" },
+        { sis: "unknown", name: "Nobody_Here" },
+        { sis: "unknown", name: "Smudged_Sheet" }
+      ],
+      extraStudents: ["Carol King"]
+    });
+    const [carol] = extras;
+    await processToReview(batchId);
+    await loginAsUser(page, instructor, course);
+    await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
+    await expect(examRow(page, 1).getByText("Confident", { exact: true })).toBeVisible({ timeout: 15_000 });
+    const counter = page.getByRole("status").filter({ hasText: "reviewed" }).filter({ visible: true });
+
+    // Confirm #1, flag #2, change student on #3 to Carol King, and flag+unflag #4.
+    await examRow(page, 1).getByRole("button", { name: "Confirm" }).click();
+    await expect(examRow(page, 1).getByText("Validated", { exact: true })).toBeVisible();
+
+    await examRow(page, 2).getByRole("button", { name: "Flag" }).click();
+    await expect(examRow(page, 2).getByText("Flagged", { exact: true })).toBeVisible();
+
+    await pickStudent(page, 3, "Carol King");
+    await expect(examRow(page, 3)).toContainText("Carol King");
+
+    await examRow(page, 4).getByRole("button", { name: "Flag" }).click();
+    await expect(examRow(page, 4).getByText("Flagged", { exact: true })).toBeVisible();
+    await examRow(page, 4).getByRole("button", { name: "Unflag" }).click();
+    await expect(examRow(page, 4).getByText("Needs Attention", { exact: true })).toBeVisible();
+    await expect(counter).toContainText("2 of 4 reviewed");
+
+    // Reload and verify confirm, flag, change, and unflag all persisted.
+    await page.reload();
+    await expect(counter).toContainText("2 of 4 reviewed", { timeout: 15_000 });
+    await expect(examRow(page, 1).getByText("Validated", { exact: true })).toBeVisible();
+    await expect(examRow(page, 2).getByText("Flagged", { exact: true })).toBeVisible();
+    await expect(examRow(page, 2).getByRole("button", { name: "Unflag" })).toBeVisible();
+    await expect(examRow(page, 3)).toContainText("Carol King");
+    await expect(examRow(page, 4).getByText("Needs Attention", { exact: true })).toBeVisible();
+    await expect(examRow(page, 4).getByRole("button", { name: "Flag" })).toBeVisible();
+
+    const { data: persisted } = await supabase
+      .from("exam_scanned_submissions")
+      .select("match_status, matched_profile_id")
+      .eq("batch_id", batchId)
+      .order("exam_index");
+    expect(persisted?.map((r) => r.match_status)).toEqual(["confirmed", "skipped", "suggested", "unmatched"]);
+    expect(persisted?.[2]?.matched_profile_id).toBe(carol.private_profile_id);
+  });
+
   test("I7, I3: confirming and flagging update the category and the counter, which survives a refresh", async ({
     page
   }) => {
@@ -145,7 +281,7 @@ test.describe("Scan & Match redesign: review actions", () => {
     await expect(examRow(page, 1).getByText("Validated", { exact: true })).toBeVisible();
     await expect(counter).toContainText("1 of 3 reviewed");
 
-    await examRow(page, 3).getByRole("button", { name: "Skip" }).click();
+    await examRow(page, 3).getByRole("button", { name: "Flag" }).click();
     await expect(examRow(page, 3).getByText("Flagged", { exact: true })).toBeVisible();
     await expect(counter).toContainText("2 of 3 reviewed");
 
@@ -268,12 +404,147 @@ test.describe("Scan & Match redesign: bulk confirmation", () => {
 });
 
 test.describe("Scan & Match redesign: summary and finalization", () => {
-  test.fixme("F13: the review summary lists each scan's student or flagged status", async () => {});
-  test.fixme("F14: finalizing requests submission creation and shows progress", async () => {});
-  test.fixme(
-    "F15: success tags the batch Submissions created; failure shows an error and returns to the summary",
-    async () => {}
-  );
+  test("F13: the review summary lists each scan's student or flagged status", async ({ page }) => {
+    test.setTimeout(150_000);
+    const { batchId } = await openScanMatch(page, "redesign F13");
+
+    // Apply a narrow filter in S3; S7 must still show every scan in the batch.
+    const filters = page.getByRole("group", { name: "Show exams by category" }).filter({ visible: true });
+    await filters.getByRole("button", { name: "Flagged (1)" }).click();
+    await expect(examRow(page, 1)).toHaveCount(0);
+
+    await page.getByRole("button", { name: "Create 1 submission(s)" }).click();
+    const summary = summaryRegion(page);
+    await expect(summary).toBeVisible();
+    await expect(filters).toHaveCount(0);
+
+    const counts = summary.getByRole("group", { name: "Review summary counts" });
+    await expect(counts).toContainText("To be created: 1");
+    await expect(counts).toContainText("Flagged: 1");
+    await expect(counts).toContainText("Not yet reviewed: 2");
+    await expect(counts).toContainText("Already created: 0");
+
+    await expect(summary.getByRole("row")).toHaveCount(5); // header + all 4 scans
+    await expect(summaryRow(page, 1)).toContainText("Alice Smith");
+    await expect(summaryRow(page, 1)).toContainText("Not yet reviewed");
+    await expect(summaryRow(page, 2)).toContainText("Bob Jones");
+    await expect(summaryRow(page, 2)).toContainText("To be created");
+    await expect(summaryRow(page, 3)).toContainText("Nobody Here");
+    await expect(summaryRow(page, 3)).toContainText("Not yet reviewed");
+    await expect(summaryRow(page, 4)).toContainText("Smudged Sheet");
+    await expect(summaryRow(page, 4)).toContainText("Flagged");
+    await expect(summary).not.toContainText("%");
+    await expect(summary).not.toContainText(/confidence/i);
+
+    // Back to review and Esc both return to S3 without starting finalization.
+    await summary.getByRole("button", { name: "Back to review" }).click();
+    await expect(summary).toHaveCount(0);
+    await expect(filters).toBeVisible();
+    expect(await batchStatus(batchId)).toBe("review");
+
+    await page.getByRole("button", { name: "Create 1 submission(s)" }).click();
+    await expect(summary).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(summary).toHaveCount(0);
+    await expect(filters).toBeVisible();
+    expect(await batchStatus(batchId)).toBe("review");
+  });
+
+  test("F14: finalizing requests submission creation and shows progress", async ({ page }) => {
+    test.setTimeout(150_000);
+    const { course, instructor, assignment, batchId } = await seedUploadedBatch("redesign F14");
+    await processToReview(batchId);
+    await loginAsUser(page, instructor, course);
+    await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
+    await expect(examRow(page, 1).getByText("Confident", { exact: true })).toBeVisible({ timeout: 15_000 });
+
+    for (const n of [1, 2]) {
+      await examRow(page, n).getByRole("button", { name: "Confirm" }).click();
+      await expect(examRow(page, n).getByText("Validated", { exact: true })).toBeVisible();
+    }
+
+    // Hold the finalize RPC briefly so the initial progress state is observable.
+    let rpcCalls = 0;
+    let releaseRpc!: () => void;
+    const rpcReleased = new Promise<void>((resolve) => (releaseRpc = resolve));
+    await page.route("**/rest/v1/rpc/enqueue_exam_finalize*", async (route) => {
+      rpcCalls++;
+      await rpcReleased;
+      await route.continue();
+    });
+
+    await page.getByRole("button", { name: "Create 2 submission(s)" }).click();
+    await summaryRegion(page).getByRole("button", { name: "Finalize 2 submission(s)" }).click();
+
+    const dialog = finalizeDialog(page);
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole("status")).toContainText("Creating submissions");
+
+    releaseRpc();
+    await expect.poll(() => batchStatus(batchId)).toBe("finalizing");
+    expect(rpcCalls).toBe(1);
+    await expect(dialog.getByRole("status")).toContainText("Creating submissions: 0 of 2", { timeout: 15_000 });
+    // Escape cannot dismiss the progress dialog while submissions are being created.
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeVisible();
+  });
+
+  test("F15: success tags the batch Submissions created; failure shows an error and returns to the summary", async ({
+    page
+  }) => {
+    test.setTimeout(180_000);
+    const { course, instructor, assignment, batchId } = await seedUploadedBatch("redesign F15");
+    await processToReview(batchId);
+    await loginAsUser(page, instructor, course);
+    await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
+    await expect(examRow(page, 1).getByText("Confident", { exact: true })).toBeVisible({ timeout: 15_000 });
+
+    for (const n of [1, 2]) {
+      await examRow(page, n).getByRole("button", { name: "Confirm" }).click();
+      await expect(examRow(page, n).getByText("Validated", { exact: true })).toBeVisible();
+    }
+
+    // Failure path: simulated RPC error closes S8 and returns to S7 with a descriptive error and no success text.
+    const failRoute = "**/rest/v1/rpc/enqueue_exam_finalize*";
+    await page.route(failRoute, async (route) => {
+      await route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({ message: "simulated finalize failure" })
+      });
+    });
+
+    await page.getByRole("button", { name: "Create 2 submission(s)" }).click();
+    await summaryRegion(page).getByRole("button", { name: "Finalize 2 submission(s)" }).click();
+
+    await expect(finalizeDialog(page)).toHaveCount(0);
+    await expect(summaryRegion(page)).toBeVisible();
+    await expect(summaryRegion(page).getByRole("alert")).toContainText(/simulated finalize failure/i);
+    await expect(page.getByText("Submissions created").filter({ visible: true })).toHaveCount(0);
+    expect(await batchStatus(batchId)).toBe("review");
+
+    // Success path: removing the fault lets the instructor retry from S7 and complete.
+    await page.unroute(failRoute);
+    await summaryRegion(page).getByRole("button", { name: "Finalize 2 submission(s)" }).click();
+    await expect(finalizeDialog(page)).toBeVisible();
+
+    await expect
+      .poll(
+        async () => {
+          await runExamWorker();
+          return batchStatus(batchId);
+        },
+        { timeout: 90_000, intervals: [1000, 2000, 3000] }
+      )
+      .toBe("completed");
+
+    await expect(finalizeDialog(page)).toHaveCount(0, { timeout: 15_000 });
+    await expect(summaryRegion(page)).toHaveCount(0);
+    await expect(page.getByText("Submissions created").filter({ visible: true })).toBeVisible({ timeout: 15_000 });
+    for (const n of [1, 2]) {
+      await expect(examRow(page, n).getByText("Created", { exact: true })).toBeVisible({ timeout: 15_000 });
+    }
+  });
   test.fixme("C4: match editing is unavailable once the batch is finalizing or completed", async () => {});
 });
 
