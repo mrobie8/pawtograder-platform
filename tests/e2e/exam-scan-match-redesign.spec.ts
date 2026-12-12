@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { batchStatus, processToReview, runExamWorker, seedUploadedBatch } from "./examScanFixture";
-import { loginAsUser, supabase } from "./TestingUtils";
+import { createClass, createUserInClass, loginAsUser, supabase } from "./TestingUtils";
 
 /**
  * Placeholder end-to-end tests for the Scan & Match redesign. Each test maps to a requirement in the
@@ -18,11 +18,29 @@ function examRow(page: Page, n: number) {
 
 /** Chooses a student in exam #n's picker by typing part of the name and pressing Enter. */
 async function pickStudent(page: Page, n: number, name: string) {
-  const picker = page.getByLabel(`Student for exam #${n}`).filter({ visible: true });
+  const picker = page.getByLabel(`Student for exam #${n}`, { exact: true }).filter({ visible: true });
   await picker.click();
-  await picker.pressSequentially(name.slice(0, 4));
+  // The picker opens a list with its search box focused (SCRUM-14).
+  const search = page.getByLabel("Search students");
+  await search.pressSequentially(name.slice(0, 4));
   await expect(page.getByRole("option", { name, exact: true })).toBeVisible();
-  await page.keyboard.press("Enter");
+  await search.press("Enter");
+}
+
+/** Seeds the default batch plus Carol King, signs in as the instructor and waits for the roster to load. */
+async function openWithCarol(page: Page, label: string) {
+  const seeded = await seedUploadedBatch(label, { extraStudents: ["Carol King"] });
+  await processToReview(seeded.batchId);
+  await loginAsUser(page, seeded.instructor, seeded.course);
+  await page.goto(`/course/${seeded.course.id}/manage/assignments/${seeded.assignment.id}/exam/scans`);
+  await expect(examRow(page, 1).getByText("Confident", { exact: true })).toBeVisible({ timeout: 15_000 });
+  return { ...seeded, carol: seeded.extras[0] };
+}
+
+/** Opens exam #n's roster picker and returns its search box. */
+async function openPicker(page: Page, n: number) {
+  await page.getByLabel(`Student for exam #${n}`, { exact: true }).filter({ visible: true }).click();
+  return page.getByLabel("Search students");
 }
 
 function summaryRegion(page: Page) {
@@ -86,7 +104,7 @@ test.describe("Scan & Match redesign: display and selection", () => {
     test.setTimeout(150_000);
     await openScanMatch(page, "redesign F2");
     await expect(examRow(page, 1)).toContainText("Alice Smith");
-    await expect(examRow(page, 1).getByLabel("Student for exam #1")).toBeVisible();
+    await expect(examRow(page, 1).getByLabel("Student for exam #1", { exact: true })).toBeVisible();
     await expect(examRow(page, 3)).toContainText("Nobody Here");
     const table = page
       .locator("table")
@@ -185,8 +203,66 @@ test.describe("Scan & Match redesign: display and selection", () => {
 
 test.describe("Scan & Match redesign: review actions", () => {
   test.fixme("F4: confirming a match moves the scan to Validated and updates the counter", async () => {});
-  test.fixme("F5: roster search finds a student by name and by ID", async () => {});
-  test.fixme("F6: choosing a roster student assigns them to the scan", async () => {});
+  // Search by student ID is not covered: it is only built if the roster query can already read the ID
+  // (SCRUM-14), so these check name and email.
+  test("F5: roster search finds a student by name and by email", async ({ page }) => {
+    test.setTimeout(150_000);
+    const { carol } = await openWithCarol(page, "redesign F5");
+    const search = await openPicker(page, 3);
+
+    await search.pressSequentially("carol");
+    await expect(page.getByRole("option")).toHaveCount(1);
+    await expect(page.getByRole("option", { name: "Carol King", exact: true })).toBeVisible();
+
+    await search.fill(carol.email);
+    await expect(page.getByRole("option")).toHaveCount(1);
+    await expect(page.getByRole("option", { name: "Carol King", exact: true })).toBeVisible();
+
+    await search.fill("nobody-by-this-name");
+    await expect(page.getByRole("option")).toHaveCount(0);
+    await expect(page.getByText(/No students match/)).toBeVisible();
+  });
+
+  test("F6: choosing a roster student assigns them to the scan", async ({ page }) => {
+    test.setTimeout(150_000);
+    const { carol, batchId } = await openWithCarol(page, "redesign F6");
+    await pickStudent(page, 3, "Carol King");
+    await expect(examRow(page, 3)).toContainText("Carol King");
+
+    // The choice is saved, not just shown: exam #3 is the third scan (exam_index 2).
+    await expect
+      .poll(async () => {
+        const { data } = await supabase
+          .from("exam_scanned_submissions")
+          .select("matched_profile_id")
+          .eq("batch_id", batchId)
+          .eq("exam_index", 2)
+          .single();
+        return data?.matched_profile_id;
+      })
+      .toBe(carol.private_profile_id);
+
+    // Picking the same student again changes nothing, and the clear control empties the choice.
+    await pickStudent(page, 3, "Carol King");
+    await expect(examRow(page, 3)).toContainText("Carol King");
+    await examRow(page, 3).getByRole("button", { name: "Clear Student for exam #3" }).click();
+    await expect(examRow(page, 3).getByLabel("Student for exam #3", { exact: true })).toContainText("Select student");
+  });
+
+  test("D3: students from another course never appear in the picker", async ({ page }) => {
+    test.setTimeout(150_000);
+    const otherCourse = await createClass({ name: "Exam scan D3 other course" });
+    await createUserInClass({ role: "student", class_id: otherCourse.id, name: "Zelda Elsewhere" });
+    await openWithCarol(page, "redesign D3");
+    const search = await openPicker(page, 3);
+
+    await search.pressSequentially("zelda");
+    await expect(page.getByRole("option")).toHaveCount(0);
+    await expect(page.getByText(/No students match/)).toBeVisible();
+
+    await search.fill("alice");
+    await expect(page.getByRole("option", { name: "Alice Smith", exact: true })).toBeVisible();
+  });
   test.fixme("F7: assigning an already-matched student shows the duplicate warning", async () => {});
   test.fixme("F8: confirming the warning moves the student and clears the other scan", async () => {});
   test.fixme("F9: cancelling the warning changes no assignments", async () => {});
@@ -594,7 +670,16 @@ test.describe("Scan & Match redesign: keyboard and feedback", () => {
   test.fixme("I5: arrow keys move the selected scan", async () => {});
   test.fixme("I4: unavailable actions are disabled", async () => {});
   test.fixme("I6: each dialog has visible confirm and cancel controls, and Esc cancels", async () => {});
-  test.fixme("I8: opening roster search focuses the search field", async () => {});
+  test("I8: opening roster search focuses the search field", async ({ page }) => {
+    test.setTimeout(150_000);
+    await openWithCarol(page, "redesign I8");
+    const search = await openPicker(page, 3);
+    await expect(search).toBeFocused();
+    // Typing goes straight into the search box, with no click first.
+    await page.keyboard.type("car");
+    await expect(search).toHaveValue("car");
+    await expect(page.getByRole("option", { name: "Carol King", exact: true })).toBeVisible();
+  });
   test.fixme("I9: a loading indicator shows during slow operations and blocks repeat submits", async () => {});
 });
 

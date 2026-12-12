@@ -2,9 +2,10 @@
 
 import type { PendingAcknowledgment, RowAction, ScanReviewActions } from "@/hooks/useScanReview";
 import type { CategorizeContext, RosterStudent, ScanReviewView } from "@/lib/exam/scanReview";
+import type { StudentOption } from "@/lib/exam/rosterSearch";
 import { Table, Text } from "@chakra-ui/react";
 import { useMemo } from "react";
-import { ScanRow, type StudentOption } from "./ScanRow";
+import { ScanRow } from "./ScanRow";
 
 /** The Scan & Match review table: one row per scanned exam the filter shows, in exam order. */
 export function ScanTable({
@@ -42,10 +43,12 @@ export function ScanTable({
         .map((s) => ({
           value: s.profile_id,
           label: ctx.nameIsShared(s.name) ? `${s.name} (${s.email ?? "no email"})` : (s.name ?? s.profile_id),
+          name: s.name,
+          email: s.email,
           sort: s.sortable_name || s.name || ""
         }))
         .sort((a, b) => a.sort.localeCompare(b.sort))
-        .map(({ value, label }) => ({ value, label })),
+        .map(({ value, label, name, email }) => ({ value, label, name, email })),
     [roster, ctx]
   );
 

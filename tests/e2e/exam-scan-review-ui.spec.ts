@@ -18,11 +18,13 @@ function examRow(page: Page, n: number) {
 
 /** Chooses a student in exam #n's picker the way an instructor does: type part of the name, then Enter. */
 async function pickStudent(page: Page, n: number, name: string) {
-  const picker = page.getByLabel(`Student for exam #${n}`).filter({ visible: true });
+  const picker = page.getByLabel(`Student for exam #${n}`, { exact: true }).filter({ visible: true });
   await picker.click();
-  await picker.pressSequentially(name.slice(0, 4));
+  // The picker opens a list with its search box focused (SCRUM-14).
+  const search = page.getByLabel("Search students");
+  await search.pressSequentially(name.slice(0, 4));
   await expect(page.getByRole("option", { name, exact: true })).toBeVisible();
-  await page.keyboard.press("Enter");
+  await search.press("Enter");
 }
 
 /** Waits until exam #n's picker shows `name` from the roster. Rows load before the roster, and until
@@ -30,7 +32,7 @@ async function pickStudent(page: Page, n: number, name: string) {
 async function expectRosterSelection(page: Page, n: number, name: string) {
   const cell = examRow(page, n)
     .getByRole("cell")
-    .filter({ has: page.getByLabel(`Student for exam #${n}`) });
+    .filter({ has: page.getByLabel(`Student for exam #${n}`, { exact: true }) });
   await expect(cell, `exam #${n}'s picker shows ${name} from the roster`).toContainText(name);
 }
 
@@ -124,8 +126,9 @@ test.describe("Scan & Match progress and refresh (#1262)", () => {
     for (const button of await page.getByRole("button", { name: /^(Flag|Unflag)$/ }).all())
       await expect(button).toBeDisabled();
     // One picker per scanned exam, all disabled; counted, so the check cannot pass on an empty list.
-    // Looked up inside the visible rows: a disabled picker's input has no size and no role.
-    const pickers = page.locator("tr").filter({ visible: true }).locator('input[aria-label^="Student for exam #"]');
+    // Looked up inside the visible rows, by the button each picker is (a clear control, shown only
+    // when a student is chosen, has a label that starts with "Clear").
+    const pickers = page.locator("tr").filter({ visible: true }).locator('button[aria-label^="Student for exam #"]');
     await expect(pickers).toHaveCount(3);
     for (const picker of await pickers.all()) await expect(picker).toBeDisabled();
   });
@@ -353,7 +356,7 @@ test.describe("Match review after an error (#1270)", () => {
     await expect(examRow(page, 1).getByText("Validated", { exact: true })).toBeVisible();
     await expect(examRow(page, 2).getByText("Validated", { exact: true })).toBeVisible();
     // Read-only while errored: finalize messages from the failed run may still be in the queue.
-    await expect(examRow(page, 1).locator('input[aria-label="Student for exam #1"]')).toBeDisabled();
+    await expect(examRow(page, 1).locator('button[aria-label="Student for exam #1"]')).toBeDisabled();
     await expect(examRow(page, 1).getByRole("button", { name: "Confirm" })).toBeDisabled();
 
     await page.getByRole("button", { name: "Create 2 submission(s)" }).click();
@@ -394,7 +397,7 @@ test.describe("Match review after an error (#1270)", () => {
     });
     expect((await scannedRow(batchId, 1)).matched_profile_id).toBe(bob.private_profile_id);
     // Back in review, the rows can be worked on again.
-    await expect(page.getByLabel("Student for exam #2").filter({ visible: true })).toBeEnabled();
+    await expect(page.getByLabel("Student for exam #2", { exact: true }).filter({ visible: true })).toBeEnabled();
   });
 
   test("Create from an out-of-date errored screen is refused while another grader's Retry is running", async ({

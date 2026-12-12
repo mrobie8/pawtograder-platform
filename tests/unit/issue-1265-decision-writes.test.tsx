@@ -81,6 +81,15 @@ function row(id: number, overrides: Record<string, unknown> = {}) {
 const review = () =>
   render(wrap(<MatchReview batchId={5} classId={7} batchStatus="review" onBatchChanged={jest.fn()} />));
 
+beforeAll(() => {
+  // jsdom has no ResizeObserver; Chakra's popover positioning uses it (same shim as the survey tests).
+  global.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver;
+});
+
 beforeEach(() => {
   mockWrites.length = 0;
   mockToastError.mockReset();
@@ -156,10 +165,11 @@ test("picking a student and skipping apply only to the exam as shown, and a miss
   // #1270's searchable picker: type, then choose with Enter.
   const picker = screen.getByRole("combobox");
   await waitFor(() => expect(picker).not.toBeDisabled());
-  fireEvent.focus(picker);
-  fireEvent.change(picker, { target: { value: "Dana" } });
+  fireEvent.click(picker);
+  const search = await screen.findByLabelText("Search students");
+  fireEvent.change(search, { target: { value: "Dana" } });
   await screen.findAllByRole("option");
-  await act(async () => fireEvent.keyDown(picker, { key: "Enter", code: "Enter" }));
+  await act(async () => fireEvent.keyDown(search, { key: "Enter", code: "Enter" }));
   await waitFor(() => expect(mockWrites).toHaveLength(1));
   expect(mockWrites[0]).toEqual(
     expect.arrayContaining([

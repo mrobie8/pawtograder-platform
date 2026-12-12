@@ -38,6 +38,12 @@ import MatchReview from "@/app/course/[course_id]/manage/assignments/[assignment
 
 const wrap = (ui: React.ReactElement) => <ChakraProvider value={defaultSystem}>{ui}</ChakraProvider>;
 
+/** Opens a row's student picker (SCRUM-14) and returns its search box, which has focus. */
+async function openPicker(picker: HTMLElement) {
+  fireEvent.click(picker);
+  return screen.findByLabelText("Search students");
+}
+
 // 200 students, listed out of order; Clark Johnson is one of them.
 const roster = Array.from({ length: 199 }, (_, i) => ({
   private_profile_id: `p${i}`,
@@ -59,6 +65,15 @@ const unmatchedRow = {
   finalized_at: null
 };
 
+beforeAll(() => {
+  // jsdom has no ResizeObserver; Chakra's popover positioning uses it (same shim as the survey tests).
+  global.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver;
+});
+
 beforeEach(() => {
   mockUpdates.length = 0;
   mockResults.user_roles = () => ({ data: roster, error: null });
@@ -72,11 +87,12 @@ test("an unmatched exam says what to do, and the picker finds one student among 
 
   const picker = screen.getByLabelText("Student for exam #1");
   await waitFor(() => expect(picker).not.toBeDisabled());
-  fireEvent.focus(picker);
-  fireEvent.change(picker, { target: { value: "cla" } });
+  const search = await openPicker(picker);
+  expect(search).toHaveFocus();
+  fireEvent.change(search, { target: { value: "cla" } });
   const options = await screen.findAllByRole("option");
   expect(options.map((o) => o.textContent)).toEqual(["Clark Johnson"]);
-  fireEvent.keyDown(picker, { key: "Enter", code: "Enter" });
+  fireEvent.keyDown(search, { key: "Enter", code: "Enter" });
   await waitFor(() => expect(mockUpdates).toContainEqual(expect.objectContaining({ matched_profile_id: "clark" })));
 });
 
@@ -84,7 +100,7 @@ test("the picker lists the roster sorted by sortable name", async () => {
   render(wrap(<MatchReview batchId={5} classId={7} batchStatus="review" onBatchChanged={jest.fn()} />));
   const picker = await screen.findByLabelText("Student for exam #1");
   await waitFor(() => expect(picker).not.toBeDisabled());
-  fireEvent.keyDown(picker, { key: "ArrowDown", code: "ArrowDown" });
+  await openPicker(picker);
   const options = await screen.findAllByRole("option");
   expect(options).toHaveLength(200);
   expect(options[0]).toHaveTextContent("Student 001");
@@ -138,16 +154,15 @@ test("clearing a pick makes the exam unmatched; choosing the same student again 
   const picker = await screen.findByLabelText("Student for exam #1");
   expect((await screen.findAllByText("Clark Johnson")).length).toBeGreaterThan(1); // scanned name + picked value
 
-  fireEvent.focus(picker);
-  fireEvent.change(picker, { target: { value: "Clark" } });
+  const search = await openPicker(picker);
+  fireEvent.change(search, { target: { value: "Clark" } });
   await screen.findAllByRole("option");
-  fireEvent.keyDown(picker, { key: "Enter", code: "Enter" });
+  fireEvent.keyDown(search, { key: "Enter", code: "Enter" });
   await new Promise((r) => setTimeout(r, 50));
   expect(mockUpdates).toEqual([]);
 
-  // Clear with the keyboard: Backspace in the empty search box removes the pick.
-  fireEvent.change(picker, { target: { value: "" } });
-  fireEvent.keyDown(picker, { key: "Backspace", code: "Backspace" });
+  // The clear control removes the pick.
+  fireEvent.click(screen.getByRole("button", { name: "Clear Student for exam #1" }));
   await waitFor(() =>
     expect(mockUpdates).toContainEqual({ matched_profile_id: null, match_status: "unmatched", match_confidence: null })
   );
@@ -176,8 +191,8 @@ test("search matches names only, not the profile ids behind them", async () => {
   render(wrap(<MatchReview batchId={5} classId={7} batchStatus="review" onBatchChanged={jest.fn()} />));
   const picker = await screen.findByLabelText("Student for exam #1");
   await waitFor(() => expect(picker).not.toBeDisabled());
-  fireEvent.focus(picker);
-  fireEvent.change(picker, { target: { value: "ed" } });
+  const search = await openPicker(picker);
+  fireEvent.change(search, { target: { value: "ed" } });
   const options = await screen.findAllByRole("option");
   expect(options.map((o) => o.textContent)).toEqual(["Ed Park"]);
 });
@@ -206,19 +221,19 @@ test("two students with the same name are told apart in the picker, and the chos
   render(wrap(<MatchReview batchId={5} classId={7} batchStatus="review" onBatchChanged={jest.fn()} />));
   const picker = await screen.findByLabelText("Student for exam #1");
   await waitFor(() => expect(picker).not.toBeDisabled());
-  fireEvent.focus(picker);
-  fireEvent.keyDown(picker, { key: "ArrowDown", code: "ArrowDown" });
-  const labels = (await screen.findAllByRole("option")).map((o) => o.textContent);
+  const search = await openPicker(picker);
+  // An option's accessible name is its label, which carries the email for shared names.
+  const labels = (await screen.findAllByRole("option")).map((o) => o.getAttribute("aria-label"));
   // Names compared as #1265 compares them (case, spacing): the two Alex Chens collide, Dana does not.
   expect(labels).toEqual(
     expect.arrayContaining(["Alex Chen (achen@school.edu)", "alex  CHEN (alex.chen2@school.edu)", "Dana Lee"])
   );
   expect(new Set(labels).size).toBe(labels.length);
 
-  fireEvent.change(picker, { target: { value: "alex.chen2" } });
-  expect((await screen.findAllByRole("option")).map((o) => o.textContent)).toEqual([
+  fireEvent.change(search, { target: { value: "alex.chen2" } });
+  expect((await screen.findAllByRole("option")).map((o) => o.getAttribute("aria-label"))).toEqual([
     "alex  CHEN (alex.chen2@school.edu)"
   ]);
-  fireEvent.keyDown(picker, { key: "Enter", code: "Enter" });
+  fireEvent.keyDown(search, { key: "Enter", code: "Enter" });
   await waitFor(() => expect(mockUpdates).toContainEqual(expect.objectContaining({ matched_profile_id: "alex-b" })));
 });

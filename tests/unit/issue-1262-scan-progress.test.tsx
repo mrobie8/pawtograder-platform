@@ -63,6 +63,15 @@ const wrap = (ui: React.ReactElement) => <ChakraProvider value={defaultSystem}>{
 beforeAll(() => {
   Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
 });
+beforeAll(() => {
+  // jsdom has no ResizeObserver; Chakra's popover positioning uses it (same shim as the survey tests).
+  global.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver;
+});
+
 beforeEach(() => {
   jest.useFakeTimers();
   visibility = "visible";
@@ -288,8 +297,9 @@ describe("recovery after a failed load", () => {
     expect(await screen.findByText(/Couldn.t load the student list \(roster timeout\)/)).toBeInTheDocument();
     const picker = screen.getByLabelText(/^Student for exam #/);
     expect(picker).toBeDisabled();
-    fireEvent.focus(picker);
-    fireEvent.keyDown(picker, { key: "ArrowDown", code: "ArrowDown" });
+    // A disabled picker doesn't open, so there is nothing to choose from.
+    fireEvent.click(picker);
+    expect(screen.queryByLabelText("Search students")).not.toBeInTheDocument();
     expect(screen.queryByRole("option", { name: "Ada Lovelace" })).not.toBeInTheDocument();
 
     mockResults.user_roles = () => ({
@@ -297,7 +307,7 @@ describe("recovery after a failed load", () => {
       error: null
     });
     await act(async () => jest.advanceTimersByTime(4000));
-    fireEvent.keyDown(screen.getAllByRole("combobox")[0], { key: "ArrowDown", code: "ArrowDown" });
+    fireEvent.click(screen.getAllByRole("combobox")[0]);
     expect(await screen.findByRole("option", { name: "Ada Lovelace" })).toBeInTheDocument();
     expect(screen.queryByText(/Couldn.t load the student list/)).not.toBeInTheDocument();
 
