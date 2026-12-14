@@ -609,13 +609,18 @@ describe("Ticket 17 (SCRUM-21): action safety", () => {
     ["flag", 1, "Skip failed"],
     ["unflag", 3, "Unflag failed"]
   ] as const)("locks %s per row and clears the busy state after a rejected request", async (action, id, title) => {
-    mockRoster = [{ private_profile_id: "student-2", profiles: { name: "Ada Lovelace" }, users: null }];
+    mockRoster = [
+      { private_profile_id: "student-2", profiles: { name: "Ada Lovelace" }, users: null },
+      { private_profile_id: "student-9", profiles: { name: "Grace Hopper" }, users: null }
+    ];
     mockRows[1].detected_name = "Ada Lovelace";
     const { result } = await renderLoaded();
     let reject!: (error: Error) => void;
     mockWriteResult = () => new Promise((_, fail) => (reject = fail));
+    // Assign a student no other exam holds: student-2 is confirmed on exam 2, so picking it for exam 1
+    // would open the duplicate warning (F7) and write nothing.
     const invoke = () =>
-      action === "assign" ? result.current.actions.assignStudent(id, "student-2") : result.current.actions[action](id);
+      action === "assign" ? result.current.actions.assignStudent(id, "student-9") : result.current.actions[action](id);
     let pending!: Promise<void>;
     act(() => {
       pending = invoke();

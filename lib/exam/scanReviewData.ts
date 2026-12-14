@@ -200,6 +200,24 @@ export async function unflagScan(supabase: Client, row: ScanRow): Promise<WriteR
 }
 
 /**
+ * Unconfirms a Validated (confirmed) scan as it was shown, keeping its student as a suggestion.
+ * Clears the stored confidence so the row goes back to Needs Attention, not Confident: a reviewer
+ * who took back a confirmation should look at the scan again, and it should not be confirmable in
+ * bulk. Refuses rows that already have a submission or have been finalized.
+ */
+export async function unconfirmScan(supabase: Client, row: ScanRow): Promise<WriteResult> {
+  let update = supabase
+    .from("exam_scanned_submissions")
+    .update({ match_status: row.matched_profile_id ? "suggested" : "unmatched", match_confidence: null })
+    .eq("id", row.id)
+    .eq("match_status", "confirmed")
+    .is("submission_id", null)
+    .is("finalized_at", null);
+  update = asShown(update, "matched_profile_id", row.matched_profile_id);
+  return writeResult(await update.select("id"));
+}
+
+/**
  * Queues submission creation for the batch's confirmed, unfinalized exams and moves the batch to
  * finalizing. Returns how many were queued. Throws the PostgREST error when the database refuses.
  */

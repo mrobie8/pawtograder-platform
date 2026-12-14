@@ -26,6 +26,7 @@ import {
   reassignStudent,
   setMatch,
   skipScan,
+  unconfirmScan,
   unflagScan
 } from "@/lib/exam/scanReviewData";
 import { findDuplicate } from "@/lib/exam/scanDuplicates";
@@ -72,7 +73,7 @@ export type ScanReviewDialog =
 export type CategoryFilter = ScanCategory | "all";
 
 /** The mutation in flight for a single row. Other rows remain independently reviewable. */
-export type RowAction = "assign" | "confirm" | "flag" | "unflag";
+export type RowAction = "assign" | "confirm" | "unconfirm" | "flag" | "unflag";
 
 function isMatchFrozen(status: string) {
   return status === "finalizing" || status === "completed" || status === "error";
@@ -93,6 +94,8 @@ export type ScanReviewActions = {
    * "Confirm anyway" prompt instead; confirming again with what was acknowledged writes it.
    */
   confirm(id: number, acknowledged?: Omit<PendingAcknowledgment, "id">): Promise<void>;
+  /** Takes back a Validated scan's confirmation, keeping its student, so it is Needs Attention again. */
+  unconfirm(id: number): Promise<void>;
   /** Closes the "Confirm anyway" prompt on this row, writing nothing. */
   cancelAcknowledgment(id: number): void;
   /** Flags the scan (stored as skipped), which leaves it out of submission creation. */
@@ -450,6 +453,23 @@ export function useScanReview({
     [scans, load, ctx, cancelAcknowledgment, canEditRow, canPickStudent, runRowAction, openDuplicateWarning]
   );
 
+  const unconfirm = useCallback(
+    async (id: number) => {
+      const row = scans.find((r) => r.id === id);
+      if (!canEditRow(row) || row.match_status !== "confirmed" || row.finalized_at != null) return;
+      await runRowAction(id, "unconfirm", "Unconfirm failed", async () => {
+        const result = await unconfirmScan(createClient(), row);
+        if (result.error !== null) {
+          toaster.error({ title: "Unconfirm failed", description: result.error });
+          return;
+        }
+        if (!result.applied) toaster.error({ title: "This exam changed before it was unconfirmed. Check it again." });
+        await load();
+      });
+    },
+    [scans, canEditRow, runRowAction, load]
+  );
+
   const flag = useCallback(
     async (id: number) => {
       const row = scans.find((r) => r.id === id);
@@ -736,6 +756,7 @@ export function useScanReview({
       selectPrev,
       setCategoryFilter,
       confirm,
+      unconfirm,
       cancelAcknowledgment,
       flag,
       unflag,
@@ -754,6 +775,7 @@ export function useScanReview({
       selectNext,
       selectPrev,
       confirm,
+      unconfirm,
       cancelAcknowledgment,
       flag,
       unflag,

@@ -14,6 +14,7 @@ Our redesign keeps PawtoGrader's backend unchanged and rebuilds the review scree
 
 - see each scan in one of four categories: Needs Attention, Confident, Validated, or Flagged
 - confirm a suggested match, or search the roster by name or email and assign a different student
+- unconfirm a Validated match, which sends the scan back to Needs Attention for another look
 - get a warning before assigning a student who is already matched to another confirmed scan
 - flag unreadable scans so they are left out of submission creation
 - confirm all confident matches at once after a spot-check dialog
@@ -130,6 +131,7 @@ Each test names the requirement it checks from the report, such as F7 or I9.
 | `roster-picker.test.tsx`               | Opening the roster picker, moving through it, and picking a student (F5, F6)                             |
 | `scan-match-spot-check.test.tsx`       | Spot-check dialog: opening, confirming or cancelling, while saving, on failure (F11, F12, I9, I10)       |
 | `scan-match-flag-unflag.test.tsx`      | Flag and unflag, write conflicts, locked scans and finalizing batches (F10, C4, I4)                      |
+| `scan-match-unconfirm.test.tsx`        | Unconfirm on Validated scans: back to Needs Attention, write conflicts, finalizing batches               |
 | `scan-match-summary-finalize.test.tsx` | Review summary, finalize progress dialog, and finalization results (F13 to F15, D6)                      |
 | `scan-match-access.test.tsx`           | Only course staff can reach the Scan & Match route (C2)                                                  |
 

@@ -132,17 +132,32 @@ export function ScanRow({
           </Box>
         ) : (
           <HStack gap={1}>
-            <Button
-              size="xs"
-              variant="outline"
-              ref={(el: HTMLButtonElement | null) => confirmButtonRef(r.id, el)}
-              onClick={() => actions.confirm(r.id)}
-              disabled={confirmDisabled}
-              loading={rowAction === "confirm"}
-              loadingText="Confirm"
-            >
-              Confirm
-            </Button>
+            {r.category === "validated" ? (
+              // Validated rows take back the confirmation instead; the row returns to Needs Attention.
+              <Button
+                size="xs"
+                variant="outline"
+                ref={(el: HTMLButtonElement | null) => confirmButtonRef(r.id, el)}
+                onClick={() => actions.unconfirm(r.id)}
+                disabled={locked}
+                loading={rowAction === "unconfirm"}
+                loadingText="Unconfirm"
+              >
+                Unconfirm
+              </Button>
+            ) : (
+              <Button
+                size="xs"
+                variant="outline"
+                ref={(el: HTMLButtonElement | null) => confirmButtonRef(r.id, el)}
+                onClick={() => actions.confirm(r.id)}
+                disabled={confirmDisabled}
+                loading={rowAction === "confirm"}
+                loadingText="Confirm"
+              >
+                Confirm
+              </Button>
+            )}
             {r.category === "flagged" ? (
               <Button
                 size="xs"
