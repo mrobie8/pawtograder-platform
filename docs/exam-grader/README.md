@@ -4,7 +4,7 @@ This is our team's final interface project. It redesigns the Scan & Match screen
 
 **Team:** Liam Gilbert, Hairui Li, Maya Robie, Vy Truong, Zhile Wang
 
-**Report:** [FINALSPECS.md](FINALSPECS.md) (requirements, states S0 to S8, architecture, and the client's revision notes)
+**Report:** [FinalSpecs.md](FinalSpecs.md) (requirements, states S0 to S8, architecture, and the client's revision notes)
 
 ## Project description
 
@@ -37,7 +37,7 @@ We use the platform's stack so the work can be merged upstream as a pull request
 
 ## Architecture
 
-The screen has a Model, a Controller and a View, built on PawtoGrader's backend, which we did not change. Data moves in one direction. The controller passes state to the view, and the view reports what the instructor did by calling an action. The controller asks the model to carry it out, and the reloaded state re-renders the view. The view never calls Supabase. Only the data-access module `lib/exam/scanReviewData.ts` does. Part 3 of [FINALSPECS.md](FINALSPECS.md) explains why we chose this structure.
+The screen has a Model, a Controller and a View, built on PawtoGrader's backend, which we did not change. Data moves in one direction. The controller passes state to the view, and the view reports what the instructor did by calling an action. The controller asks the model to carry it out, and the reloaded state re-renders the view. The view never calls Supabase. Only the data-access module `lib/exam/scanReviewData.ts` does. Part 3 of [FinalSpecs.md](FinalSpecs.md) explains why we chose this structure.
 
 ### Layers
 
