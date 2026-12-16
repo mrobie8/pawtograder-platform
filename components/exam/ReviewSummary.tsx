@@ -95,10 +95,20 @@ export function ReviewSummary({
         <Badge colorPalette="blue">Already created: {createdCount}</Badge>
       </Wrap>
 
-      <Text fontSize="sm" color="fg.muted">
-        Only validated exams without a submission will be created. Flagged and unreviewed exams are excluded from
-        submission creation.
-      </Text>
+      {canFinalize && flaggedCount + unreviewedCount > 0 ? (
+        // Finalizing locks the whole batch (exam_scanned_submission_freeze_match), so the scans left
+        // out now can never be matched or turned into submissions from this batch.
+        <Text fontSize="sm" color="fg.error" fontWeight="medium">
+          {flaggedCount + unreviewedCount} exam(s) will not get a submission ({flaggedCount} flagged, {unreviewedCount}{" "}
+          not yet reviewed). After you finalize, this batch is locked and these exams can no longer be matched or
+          reviewed here. To create their submissions later, upload them again as a new batch.
+        </Text>
+      ) : (
+        <Text fontSize="sm" color="fg.muted">
+          Only validated exams without a submission will be created. Flagged and unreviewed exams are excluded from
+          submission creation.
+        </Text>
+      )}
 
       {matchesFrozen && canFinalize && (
         <Text fontSize="xs" color="fg.muted">

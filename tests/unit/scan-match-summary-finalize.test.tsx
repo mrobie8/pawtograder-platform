@@ -316,6 +316,49 @@ describe("Review Summary S7 (SCRUM-18, F13, D4)", () => {
   });
 });
 
+describe("Review Summary leftover warning", () => {
+  const ctx = buildCategorizeContext(
+    mockRoster.map((r) => ({ profile_id: r.private_profile_id, name: r.profiles.name }))
+  );
+  const rows = fullBatchRows().map((r) => toReviewView(r, ctx));
+  const summary = (props: { flagged: number; unreviewed: number; canFinalize: boolean; matchesFrozen?: boolean }) =>
+    wrap(
+      <ReviewSummary
+        rows={rows}
+        ctx={ctx}
+        unfinalizedCount={1}
+        flaggedCount={props.flagged}
+        unreviewedCount={props.unreviewed}
+        createdCount={0}
+        canFinalize={props.canFinalize}
+        matchesFrozen={props.matchesFrozen ?? false}
+        busy={false}
+        error={null}
+        onFinalize={jest.fn()}
+        onBack={jest.fn()}
+      />
+    );
+  const warning = /will not get a submission/;
+
+  it("warns that flagged and unreviewed exams are locked out once the batch is finalized", () => {
+    render(summary({ flagged: 1, unreviewed: 2, canFinalize: true }));
+    expect(screen.getByText(warning)).toHaveTextContent(
+      "3 exam(s) will not get a submission (1 flagged, 2 not yet reviewed). After you finalize, this batch is locked"
+    );
+    expect(screen.queryByText(/Only validated exams/)).toBeNull();
+  });
+
+  it("keeps the plain note when nothing is left over or the batch cannot be finalized", () => {
+    const { rerender } = render(summary({ flagged: 0, unreviewed: 0, canFinalize: true }));
+    expect(screen.queryByText(warning)).toBeNull();
+    expect(screen.getByText(/Only validated exams/)).toBeInTheDocument();
+
+    rerender(summary({ flagged: 1, unreviewed: 1, canFinalize: false, matchesFrozen: true }));
+    expect(screen.queryByText(warning)).toBeNull();
+    expect(screen.getByText(/Only validated exams/)).toBeInTheDocument();
+  });
+});
+
 describe("Finalize Progress Dialog S8 (SCRUM-19, F14, I9, #1262)", () => {
   it("opens S8 on Finalize, blocks double-click duplicate RPC calls, and displays progress", async () => {
     let settleRpc!: (r: { data: number; error: null }) => void;
