@@ -24,6 +24,7 @@ The baseline is the Requirements Specification in [FinalSpecs.md](FinalSpecs.md)
 | 14  | F11, F12, D2          | Bulk confirmation skips scans that changed after the spot-check opened                   | `e226d3ed`             |
 | 15  | F13 to F15, S7, S8    | Finalization opens from "Create N submission(s)" and shows a live count                  | `bf8fd385`             |
 | 16  | Testability           | Seven end-to-end tests are still pending; unit tests cover part of what they would check | `0c31726e`             |
+| 17  | F13, S7               | The review summary warns that leftover exams are locked out once the batch is finalized  | `639bc93b`             |
 
 ## Changes in detail
 
@@ -212,6 +213,16 @@ The shortcuts are paused while the instructor types in a field, while a dialog o
 **Change:** The end-to-end tests for these seven requirements are still marked `test.fixme` in `tests/e2e/exam-scan-match-redesign.spec.ts` and show as skipped. Part of what they would check is covered by unit tests instead. For example, `scan-match-access.test.tsx` checks that only course staff can reach the route (C2), and `scan-match-flag-unflag.test.tsx` and `use-scan-review.test.tsx` check that actions are disabled on Created scans and frozen batches (C4, I4) and that repeat submissions are ignored (I9). The project README lists which test files cover which requirements.
 
 **Reasoning:** The end-to-end tests need a local Supabase with seeded scan batches, and unit tests could cover the same rules sooner and run without a database. The pending tests remain listed so the gap stays visible.
+
+### 17. The review summary warns about leftover exams
+
+**Affects:** F13 (Display Review Summary) and state S7.
+
+**Original requirement:** F13 required the summary to display each scan's assigned student or flagged status. It said nothing about what happens to the scans that are not finalized.
+
+**Change:** When flagged or unreviewed exams remain and the batch can still be finalized, the summary shows a red warning in place of the grey note. The warning says how many exams will not get a submission, split into flagged and not yet reviewed. It also says that finalizing locks the batch, so those exams can no longer be matched or reviewed in it, and that their submissions can be created later by uploading them again as a new batch. The grey note ("Only validated exams without a submission will be created") stays when nothing is left over, and when the batch is already locked. Finalizing still does not require every exam to be reviewed.
+
+**Reasoning:** Creating submissions is allowed with exams still unreviewed, and we kept that. But the backend marks the batch completed as soon as every confirmed exam has its submission, and a database trigger then refuses any match change in that batch. The leftover exams are locked for good. The grey note said only that they were "excluded from submission creation", which reads as if they were skipped this time and could be finished later. The original screen gave no warning before Create either. It mentioned the lock only in the help text for errored batches, and it suggested uploading again as a new batch only for uploads with missing pages. Showing the consequence before the click lets the instructor go back and review or flag the remaining exams, or finalize knowing what follows. The advice is to upload only the leftover exams. A new batch that confirms a student who already has a submission is refused by the backend at finalization.
 
 ## Requirements unchanged
 
