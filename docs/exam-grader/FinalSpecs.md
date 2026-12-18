@@ -1,4 +1,4 @@
-# PawtoGrader Exam Grader
+# Pawtograder Exam Grader
 
 **Team Members:** Liam Gilbert, Hairui Li, Maya Robie, Vy Truong, Zhile Wang
 
@@ -8,15 +8,15 @@
 
 ## Problem
 
-PawtoGrader is a course-management and grading platform that allows instructors and course staff to manage assignments, exams, and student submissions. For paper-based exams, instructors can upload scanned exam documents, which PawtoGrader processes using optical character recognition (OCR) to identify students and associate their exams with the course roster.
+Pawtograder is a course-management and grading platform that allows instructors and course staff to manage assignments, exams, and student submissions. For paper-based exams, instructors can upload scanned exam documents, which Pawtograder processes using optical character recognition (OCR) to identify students and associate their exams with the course roster.
 
-Although PawtoGrader already supports this process, its existing Scan & Match interface is difficult to use efficiently, particularly when instructors need to review hundreds of scanned exams. Some scans are matched to students with high confidence, while others contain unreadable handwriting, incorrect names, or ambiguous student information. Instructors must verify these matches before creating submissions for grading. Reviewing each scan individually can be time-consuming, and unclear interface actions increase the risk of assigning an exam to the wrong student.
+Although Pawtograder already supports this process, its existing Scan & Match interface is difficult to use efficiently, particularly when instructors need to review hundreds of scanned exams. Some scans are matched to students with high confidence, while others contain unreadable handwriting, incorrect names, or ambiguous student information. Instructors must verify these matches before creating submissions for grading. Reviewing each scan individually can be time-consuming, and unclear interface actions increase the risk of assigning an exam to the wrong student.
 
 Our initial prototype testing revealed several usability issues, including unclear interactive elements, difficulty discovering bulk-review functionality, and uncertainty about which scans had already been reviewed. These findings helped us identify opportunities to improve the existing interface.
 
 ## Solution
 
-Our team will redesign the Scan & Match interface within PawtoGrader's existing Exam (Scan & OCR) workflow. Rather than developing a new grading system, we will build upon PawtoGrader's existing backend functionality, which already handles exam scanning, OCR, automatic student matching, and submission creation.
+Our team will redesign the Scan & Match interface within Pawtograder's existing Exam (Scan & OCR) workflow. Rather than developing a new grading system, we will build upon Pawtograder's existing backend functionality, which already handles exam scanning, OCR, automatic student matching, and submission creation.
 
 The redesigned interface will allow instructors to review automatically generated matches, correct incorrect assignments, flag problematic scans, and finalize reviewed exams for grading.
 
@@ -28,7 +28,7 @@ To improve efficiency, the interface will support keyboard shortcuts for common 
 
 The interface will also include safeguards against incorrect assignments. For example, if an instructor selects a student already associated with another confirmed scan, a duplicate warning will appear. Before finalization, a review summary will display the results of the matching process.
 
-Our original project proposal included both defining exam regions and reviewing scanned exam matches. After evaluating the prototype feedback and the remaining implementation timeline, we narrowed our scope to the Scan & Match workflow. This allows us to focus on improving one complete user experience while integrating with PawtoGrader's existing infrastructure.
+Our original project proposal included both defining exam regions and reviewing scanned exam matches. After evaluating the prototype feedback and the remaining implementation timeline, we narrowed our scope to the Scan & Match workflow. This allows us to focus on improving one complete user experience while integrating with Pawtograder's existing infrastructure.
 
 ## Task Analysis
 
@@ -148,9 +148,9 @@ A progress dialog shown while the batch's submissions are being created.
 
 ## Platform and Technology Stack
 
-Our interface runs in a web browser as a page inside the existing PawtoGrader web application.
+Our interface runs in a web browser as a page inside the existing Pawtograder web application.
 
-Because our project redesigns a screen inside a platform already in use, we adopt PawtoGrader's existing stack:
+Because our project redesigns a screen inside a platform already in use, we adopt Pawtograder's existing stack:
 
 - **Next.js with the App Router:** Application framework.
 - **React:** User interface.
@@ -162,7 +162,7 @@ Because our project redesigns a screen inside a platform already in use, we adop
 - **Jest:** Unit testing.
 - **Playwright:** End-to-end testing.
 
-The PawtoGrader team owns the backend, which we will use without modification.
+The Pawtograder team owns the backend, which we will use without modification.
 
 This stack is appropriate because the Pawtograder team asked that our work be mergeable as a pull request, which requires matching their existing stack.
 
@@ -174,7 +174,7 @@ Finally, it closely matches the GUI Builder toolset our team is already familiar
 
 ## Major Components
 
-Our system separates into an interface, the Scan & Match screen we are building, and an application core, PawtoGrader's existing backend.
+Our system separates into an interface, the Scan & Match screen we are building, and an application core, Pawtograder's existing backend.
 
 The interface acts as a mediator between the instructors and the application core. It turns input such as clicks and keypresses into backend operations, and it turns backend data into visual output.
 
@@ -301,13 +301,13 @@ A click on the student dropdown doesn't also bubble up and select its row.
 
 ### 5. Reusing Chakra UI Components
 
-Using PawtoGrader's existing dialogs, tables, and toasts keeps our screen consistent with the rest of the platform, and those components come with keyboard and screen-reader support built in.
+Using Pawtograder's existing dialogs, tables, and toasts keeps our screen consistent with the rest of the platform, and those components come with keyboard and screen-reader support built in.
 
 ---
 
 # Part 4 — System Requirements
 
-The following requirements define the expected behavior of the redesigned PawtoGrader Scan & Match interface.
+The following requirements define the expected behavior of the redesigned Pawtograder Scan & Match interface.
 
 ## 4.1 Functional Requirements
 
@@ -417,7 +417,7 @@ The following requirements define the expected behavior of the redesigned PawtoG
 
 ### F14 — Finalize Reviewed Scans
 
-**Requirement:** When an instructor initiates finalization for an eligible batch, the interface requests submission creation through PawtoGrader's existing backend and displays the processing status.
+**Requirement:** When an instructor initiates finalization for an eligible batch, the interface requests submission creation through Pawtograder's existing backend and displays the processing status.
 
 **Priority:** Must-have
 
@@ -445,7 +445,7 @@ The following requirements define the expected behavior of the redesigned PawtoG
 
 ### D1 — Retrieve Scan Data
 
-**Requirement:** When a scan batch is opened, the interface retrieves its scanned exam records and associated student match information from PawtoGrader's existing backend.
+**Requirement:** When a scan batch is opened, the interface retrieves its scanned exam records and associated student match information from Pawtograder's existing backend.
 
 **Priority:** Must-have
 
@@ -581,15 +581,15 @@ The following requirements define the expected behavior of the redesigned PawtoG
 
 ### C1 — Existing Application Integration
 
-**Requirement:** The redesigned interface must operate within the existing PawtoGrader Next.js application without requiring a separate frontend application.
+**Requirement:** The redesigned interface must operate within the existing Pawtograder Next.js application without requiring a separate frontend application.
 
 **Priority:** Must-have
 
-**Testability:** Build test — Verify that the interface builds and runs within the existing PawtoGrader project.
+**Testability:** Build test — Verify that the interface builds and runs within the existing Pawtograder project.
 
 ### C2 — Authentication and Authorization
 
-**Requirement:** The interface must use PawtoGrader's existing authentication and course authorization mechanisms to restrict access to authorized instructors and course staff.
+**Requirement:** The interface must use Pawtograder's existing authentication and course authorization mechanisms to restrict access to authorized instructors and course staff.
 
 **Priority:** Must-have
 
@@ -597,7 +597,7 @@ The following requirements define the expected behavior of the redesigned PawtoG
 
 ### C3 — Existing Backend Integration
 
-**Requirement:** The interface must use PawtoGrader's existing OCR, automatic matching, and submission creation functionality rather than introducing separate processing pipelines.
+**Requirement:** The interface must use Pawtograder's existing OCR, automatic matching, and submission creation functionality rather than introducing separate processing pipelines.
 
 **Priority:** Must-have
 
@@ -613,7 +613,7 @@ The following requirements define the expected behavior of the redesigned PawtoG
 
 ### C5 — Repository Contribution Workflow
 
-**Requirement:** All project changes must be developed within the team's fork of the PawtoGrader repository and submitted to the original repository through pull requests for review.
+**Requirement:** All project changes must be developed within the team's fork of the Pawtograder repository and submitted to the original repository through pull requests for review.
 
 **Priority:** Must-have
 

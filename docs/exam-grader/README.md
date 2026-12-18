@@ -1,29 +1,24 @@
-# PawtoGrader Exam Grader: Scan & Match redesign
+# Pawtograder Exam Grader: Scan & Match redesign
 
-This is our team's final interface project. It redesigns the Scan & Match screen in PawtoGrader's Exam (Scan & OCR) workflow. The repository is a fork of the full PawtoGrader platform, so the [root README](../../README.md) describes the platform as a whole. This file covers only our project.
+This is our team's final interface project. It redesigns the Scan & Match screen in Pawtograder's Exam (Scan & OCR) workflow. The repository is a fork of the full Pawtograder platform, so the [root README](../../README.md) describes the platform as a whole. This file covers only our project.
 
 **Team:** Liam Gilbert, Hairui Li, Maya Robie, Vy Truong, Zhile Wang
 
 **Report:** [FinalSpecs.md](FinalSpecs.md) (requirements, states S0 to S8, architecture, and the client's revision notes)
 
-## Project description
+## Problem and solution
 
-PawtoGrader lets instructors upload scanned paper exams. It reads each scan with OCR, suggests a roster student for it, and creates submissions for grading once an instructor confirms the matches. The existing Scan & Match interface is slow to use on hundreds of scans, and it is easy to assign an exam to the wrong student.
+Pawtograder lets instructors upload scanned paper exams. It reads each scan with OCR, suggests a roster student for it, and creates submissions for grading once an instructor confirms the matches. The existing Scan & Match screen is slow to use on hundreds of scans, and its actions are unclear enough that it is easy to assign an exam to the wrong student. Our prototype testing found the same problems: participants could not tell which elements were interactive, did not discover the bulk review, and lost track of which scans they had already reviewed.
 
-Our redesign keeps PawtoGrader's backend unchanged and rebuilds the review screen so instructors can:
+Our redesign rebuilds the review screen on top of Pawtograder's backend, which we did not change. Each scan is sorted into one of five categories: Needs Attention, Confident, Validated, Flagged, or Created (the scan already has a submission, so its row is locked). The instructor can confirm a suggested student, search the roster by name or email to assign a different one, unconfirm a Validated match, or flag an unreadable scan. "Confirm all" confirms every Confident match after a spot-check dialog. The screen warns before a student ends up on two confirmed scans, shows how many scans have been reviewed, and lists the results in a summary before submissions are created. Arrow keys, Enter, F, R and Esc cover the common actions.
 
-- see each scan in one of four categories: Needs Attention, Confident, Validated, or Flagged
-- confirm a suggested match, or search the roster by name or email and assign a different student
-- unconfirm a Validated match, which sends the scan back to Needs Attention for another look
-- get a warning before assigning a student who is already matched to another confirmed scan
-- flag unreadable scans so they are left out of submission creation
-- confirm all confident matches at once after a spot-check dialog
-- follow review progress, read a batch summary, and finalize submissions
-- do the common actions from the keyboard (arrow keys, Enter, F, R, Esc)
+## Architecture overview
 
-The screen's states are S0 to S8 in the state diagram in the report. The requirements (F1 to F16, D1 to D6, I1 to I10, C1 to C5) are also in the report.
+This section carries forward Part 3 of [FinalSpecs.md](FinalSpecs.md) and describes the screen as built. The last subsection lists what changed from that plan and why.
 
-## Technology stack
+### Platform and technology stack
+
+The screen is a page inside the existing Pawtograder web application, and it uses the platform's stack:
 
 | Layer      | Choice                                                  |
 | ---------- | ------------------------------------------------------- |
@@ -33,13 +28,11 @@ The screen's states are S0 to S8 in the state diagram in the report. The require
 | Unit tests | Jest (`tests/unit/`)                                    |
 | E2E tests  | Playwright (`tests/e2e/`), run against a local Supabase |
 
-We use the platform's stack so the work can be merged upstream as a pull request.
-
-## Architecture
-
-The screen has a Model, a Controller and a View, built on PawtoGrader's backend, which we did not change. Data moves in one direction. The controller passes state to the view, and the view reports what the instructor did by calling an action. The controller asks the model to carry it out, and the reloaded state re-renders the view. The view never calls Supabase. Only the data-access module `lib/exam/scanReviewData.ts` does. Part 3 of [FinalSpecs.md](FinalSpecs.md) explains why we chose this structure.
+The Pawtograder team asked for work they can merge as a pull request, which requires their stack. React and Next.js are built for components with one-way data flow, so we followed that design instead of working around it.
 
 ### Layers
+
+The interface sits between the instructor and Pawtograder's backend, the application core. It turns clicks and keypresses into backend operations and turns backend data into what the instructor sees. Within the interface, the code is split into a Model, a Controller and a View:
 
 | Layer                                  | Where                                                                                                                       | Responsible for                                                                                                                                                                  |
 | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -47,6 +40,8 @@ The screen has a Model, a Controller and a View, built on PawtoGrader's backend,
 | Model                                  | `lib/exam/`                                                                                                                 | Domain rules with no rendering or events (categories, duplicates, progress, roster search, keyboard mapping), plus the one module that reads and writes the database.            |
 | Controller                             | `hooks/`                                                                                                                    | The live state (scans, roster, selected scan, category filter, open dialog, rows with a write in progress) and the `ScanReviewActions` object the view calls.                    |
 | View                                   | `exam/scans/page.tsx`, `exam/MatchReview.tsx`, `components/exam/`                                                           | Renders the state and turns clicks and keypresses into action calls.                                                                                                             |
+
+The application core keeps the roster in `user_roles` joined with `profiles`, and the page images in the `exam-scans` storage bucket. The worker creates submissions after the `enqueue_exam_finalize` procedure queues them.
 
 ### Components
 
@@ -57,6 +52,8 @@ The screen has a Model, a Controller and a View, built on PawtoGrader's backend,
 | `lib/exam/scanDuplicates.ts`                      | Model      | Finds another confirmed scan that already has the chosen student                                                                  |
 | `lib/exam/rosterSearch.ts`                        | Model      | Filters the roster by name or email, ignoring word order and accents                                                              |
 | `lib/exam/scanShortcuts.ts`                       | Model      | Maps a keypress to an action, and ignores keys while the user is typing                                                           |
+| `lib/exam/nameAgreement.ts` (existing)            | Model      | Compares the name read from the paper with a roster name                                                                          |
+| `lib/exam/scanBatchStatus.ts` (existing)          | Model      | What each batch status means, for the batch list                                                                                  |
 | `hooks/useScanReview.ts`                          | Controller | Holds the screen's state and exposes `ScanReviewActions`                                                                          |
 | `hooks/useScanReviewShortcuts.ts`                 | Controller | One document-level key listener that calls the actions                                                                            |
 | `hooks/useScanImages.ts`                          | Controller | Loads and signs scan page images, only once a row scrolls into view                                                               |
@@ -66,14 +63,78 @@ The screen has a Model, a Controller and a View, built on PawtoGrader's backend,
 | `ScanCategoryBadge.tsx`, `ScanCategoryFilter.tsx` | View       | Category badge on each row and the filter above the table                                                                         |
 | `SpotCheckDialog.tsx`                             | View       | "Confirm all" spot-check of Confident matches (S4)                                                                                |
 | `RosterPicker.tsx`                                | View       | Searchable student picker (S5)                                                                                                    |
-| `DuplicateStudentDialog.tsx`                      | View       | Duplicate warning with Reassign or Cancel (S6)                                                                                    |
+| `DuplicateStudentDialog.tsx`                      | View       | Duplicate warning with "Yes, move student" or No (S6)                                                                             |
 | `ScanPreview.tsx`                                 | View       | Name and student ID crops in each row, and the full-page scan dialog                                                              |
 | `ReviewSummary.tsx`                               | View       | Batch summary that replaces the table (S7)                                                                                        |
 | `FinalizeProgressDialog.tsx`                      | View       | Finalization progress and results (S8)                                                                                            |
 
-### Example: confirming a scan with Enter
+### Data flow
 
-`useScanReviewShortcuts` hears Enter, and `scanShortcuts.ts` resolves it to `confirm`. The listener calls `actions.confirm(id)` in `useScanReview`, which calls `confirmMatch` in `scanReviewData.ts`. That function sends an update that applies only if the student, the name read from the paper and the match status are unchanged since the row was shown. The hook reloads the rows, and the view re-renders with the scan under Validated and the progress counter one higher.
+Data moves in one direction, and no layer skips another:
+
+1. The controller passes state to the view.
+2. The view reports what the instructor did by calling an action.
+3. The controller asks the model to carry it out.
+4. The controller stores the reloaded rows, and the new state re-renders the view.
+
+The view never calls Supabase. Only the data-access module `lib/exam/scanReviewData.ts` does. While a batch is finalizing, the controller reloads its rows every four seconds, so the progress dialog follows the worker as it creates each submission.
+
+For example, when the instructor presses Enter on a selected scan, `useScanReviewShortcuts` hears the key and `scanShortcuts.ts` resolves it to `confirm`. The listener calls `actions.confirm(id)` in `useScanReview`, which calls `confirmMatch` in `scanReviewData.ts`. That function sends an update that applies only if the student, the name read from the paper and the match status are unchanged since the row was shown. The hook reloads the rows, and the view re-renders with the scan under Validated and the progress counter one higher.
+
+### Key design decisions
+
+#### 1. Component-based MVC with one-way data flow
+
+The backend already existed, so most of the complexity is in the interface. We follow React's one-way data flow but keep the Model, View and Controller in separate folders, because components on their own tend to mix concerns and would make the logic harder to test. The controller also reshapes backend data into what the view needs, such as categories and progress counts, much as a ViewModel would.
+
+#### 2. Categories are calculated, not stored
+
+`categorize` derives each scan's category from fields the backend already stores, so the backend needed no changes. A scan with a submission is Created, a confirmed scan is Validated, and a skipped scan is Flagged. A suggested scan is Confident only when its stored code says the SIS ID and name agree and the name on the paper names the suggested student and no other roster student. Everything else needs attention.
+
+#### 3. Dialogs and popovers instead of new pages
+
+The spot-check, the duplicate warning, the full-page scan and the finalization progress open as dialogs over the table. The roster picker is a popover in the row's Student column, and the "Confirm anyway" prompt opens inside the row. A reviewer working through hundreds of scans never loses their place. Only the review summary replaces the table, and Esc brings the table back.
+
+#### 4. Event handling
+
+One document-level keyboard listener handles every shortcut and ignores keys while the user types or while a dialog is open. A click inside the roster picker stops propagating, so it does not also select the row. Buttons for long actions such as "Confirm all" and finalization disable themselves until they finish, and each row is blocked while one of its actions is in flight, so a double click cannot run an action twice.
+
+#### 5. Reusing Chakra UI components
+
+Pawtograder's existing dialogs, popovers, tables and toasts keep the screen consistent with the rest of the platform, and they come with keyboard and screen reader support.
+
+### Changes from the planned architecture
+
+The layers and the data flow are as planned. These are the structural differences:
+
+| Planned                                                      | Built                                                                                                                      | Why                                                                                                                                                                                                                |
+| ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| The keyboard listener in the controller maps keys to actions | The mapping is a pure function in the model (`scanShortcuts.ts`); the listener in `useScanReviewShortcuts.ts` only runs it | Every pause rule (typing, open dialogs, held keys, locked rows) can be unit tested without a browser                                                                                                               |
+| A model module that tracks review progress                   | Progress is counted in `scanReview.ts`, next to the categories                                                             | Reviewed is defined by category (Validated, Flagged or Created), so the two belong together                                                                                                                        |
+| No module for roster search                                  | New model module `rosterSearch.ts`                                                                                         | The client asked for search in place of the native dropdown over the whole roster                                                                                                                                  |
+| Scan preview only on request                                 | New controller hook `useScanImages.ts` loads name and student ID crops for each row as it scrolls into view                | The client suggested showing the scanned regions in the row. Loading on scroll keeps a large batch from requesting every image at once.                                                                            |
+| Roster search opens as a dialog                              | A popover in the row's Student column                                                                                      | The picker replaces the old dropdown in the same column, and the row with its scan crops stays visible while the instructor searches                                                                               |
+| The row shows the confidence value                           | The row component receives a view of the scan with no confidence field                                                     | The stored value is a reason code, not a percentage, and the client asked us not to show it. Removing the field means a later change cannot display it by accident.                                                |
+| Four categories                                              | Five, with Created, and Confident needs the roster as well as the stored code                                              | The backend has five match states, and rows with a submission cannot be changed. Two roster students can share the name the worker read, so the code alone cannot tell whether a match is safe to confirm in bulk. |
+| Writes as plain updates                                      | Every write in `scanReviewData.ts` applies only if the row is unchanged since it was shown                                 | Other graders and the worker change the same rows. A plain update could overwrite their change, or confirm a match nobody looked at.                                                                               |
+
+## Repository structure
+
+The repository is a fork of the whole platform. These are the parts that matter for this project:
+
+| Path                                                              | What lives there                                                                                                                                                                                            |
+| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `app/course/[course_id]/manage/assignments/[assignment_id]/exam/` | The Exam (Scan & OCR) pages. `scans/page.tsx` is the Scan & Match step and `MatchReview.tsx` is our review screen. `template/` and `RegionEditor.tsx` belong to the template step, which we did not change. |
+| `components/exam/`                                                | Our view components (see Components above). `QuestionTreeEditor.tsx` belongs to the platform.                                                                                                               |
+| `components/ui/`                                                  | The platform's Chakra UI wrappers, such as dialogs, popovers and toasts                                                                                                                                     |
+| `hooks/`                                                          | Our controller hooks `useScanReview.ts`, `useScanReviewShortcuts.ts` and `useScanImages.ts`, among the platform's other hooks                                                                               |
+| `lib/exam/`                                                       | The model: our scan review modules and the platform's existing exam code, such as `nameAgreement.ts` and `pdfGenerate.ts`                                                                                   |
+| `supabase/migrations/`                                            | The database schema, the triggers that lock finalized batches, and the `enqueue_exam_finalize` procedure. We did not change them.                                                                           |
+| `supabase/functions/exam-async-worker/`                           | The background worker that runs OCR, suggests matches and creates submissions                                                                                                                               |
+| `utils/supabase/`                                                 | Supabase clients and the generated database types                                                                                                                                                           |
+| `tests/unit/`, `tests/e2e/`                                       | Jest and Playwright tests (see Tests below)                                                                                                                                                                 |
+| `scripts/`                                                        | Database seeding, including the exam scenarios in `scripts/examTemplates.ts`                                                                                                                                |
+| `docs/exam-grader/`                                               | This README, the report (`FinalSpecs.md`) and the requirements changelog (`Changelog.md`)                                                                                                                   |
 
 ## Build and run
 
@@ -119,21 +180,22 @@ Each test names the requirement it checks from the report, such as F7 or I9.
 
 ### Unit tests (`tests/unit/`)
 
-| File                                   | Covers                                                                                                   |
-| -------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `exam-scan-match-categories.test.ts`   | Review categories, category counts, progress counter, which scans "Confirm all" includes (I1, I3, I7)    |
-| `exam-scan-match-duplicates.test.ts`   | Duplicate detection and reassignment (F7 to F9)                                                          |
-| `exam-roster-search.test.ts`           | Roster search by name or email                                                                           |
-| `exam-scan-shortcuts.test.ts`          | Keyboard shortcut mapping, and that keys are ignored while typing (F16, I5, I6)                          |
-| `exam-scan-review-data.test.ts`        | Data-access layer: loading, guarded writes, bulk confirm, finalize (D1, D2, C3)                          |
-| `use-scan-review.test.tsx`             | Controller hook: selection, category filter, progress, Confirm all                                       |
-| `scan-match-review-view.test.tsx`      | Scan table: category badges, progress counter, selection highlight, no confidence shown (I1, I2, I7, D4) |
-| `roster-picker.test.tsx`               | Opening the roster picker, moving through it, and picking a student (F5, F6)                             |
-| `scan-match-spot-check.test.tsx`       | Spot-check dialog: opening, confirming or cancelling, while saving, on failure (F11, F12, I9, I10)       |
-| `scan-match-flag-unflag.test.tsx`      | Flag and unflag, write conflicts, locked scans and finalizing batches (F10, C4, I4)                      |
-| `scan-match-unconfirm.test.tsx`        | Unconfirm on Validated scans: back to Needs Attention, write conflicts, finalizing batches               |
-| `scan-match-summary-finalize.test.tsx` | Review summary, finalize progress dialog, and finalization results (F13 to F15, D6)                      |
-| `scan-match-access.test.tsx`           | Only course staff can reach the Scan & Match route (C2)                                                  |
+| File                                   | Covers                                                                                                                         |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `exam-scan-match-categories.test.ts`   | Review categories, category counts, progress counter, which scans "Confirm all" includes (I1, I3, I7)                          |
+| `exam-scan-match-duplicates.test.ts`   | Duplicate detection and reassignment (F7 to F9)                                                                                |
+| `exam-roster-search.test.ts`           | Roster search by name or email                                                                                                 |
+| `exam-scan-shortcuts.test.ts`          | Keyboard shortcut mapping, including Enter unconfirming a Validated scan, and that keys are ignored while typing (F16, I5, I6) |
+| `exam-scan-review-data.test.ts`        | Data-access layer: loading, guarded writes, bulk confirm, finalize (D1, D2, C3)                                                |
+| `use-scan-review.test.tsx`             | Controller hook: selection, category filter, progress, Confirm all                                                             |
+| `scan-match-review-view.test.tsx`      | Scan table: category badges, progress counter, selection highlight, no confidence shown (I1, I2, I7, D4)                       |
+| `scan-preview.test.tsx`                | Name and student ID crops, the whole-page fallback, and Retry when an image fails to load (D5)                                 |
+| `roster-picker.test.tsx`               | Opening the roster picker, moving through it, and picking a student (F5, F6)                                                   |
+| `scan-match-spot-check.test.tsx`       | Spot-check dialog: opening, confirming or cancelling, while saving, on failure (F11, F12, I9, I10)                             |
+| `scan-match-flag-unflag.test.tsx`      | Flag and unflag, write conflicts, locked scans and finalizing batches (F10, C4, I4)                                            |
+| `scan-match-unconfirm.test.tsx`        | Unconfirm on Validated scans: back to Needs Attention, write conflicts, finalizing batches                                     |
+| `scan-match-summary-finalize.test.tsx` | Review summary, finalize progress dialog, and finalization results (F13 to F15, D6)                                            |
+| `scan-match-access.test.tsx`           | Only course staff can reach the Scan & Match route (C2)                                                                        |
 
 ### End-to-end tests (`tests/e2e/`)
 
@@ -148,4 +210,4 @@ We also reuse the platform's existing scan-review tests and fixtures, such as `t
 
 ## Workflow
 
-We work in this fork and open pull requests against the upstream PawtoGrader repository for review (requirement C5).
+We work in this fork and open pull requests against the upstream Pawtograder repository for review (requirement C5).
