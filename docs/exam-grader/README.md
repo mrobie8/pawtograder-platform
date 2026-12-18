@@ -6,6 +6,8 @@ This is our team's final interface project. It redesigns the Scan & Match screen
 
 **Report:** [FinalSpecs.md](FinalSpecs.md) (requirements, states S0 to S8, architecture, and the client's revision notes)
 
+**Project docs:** [Instructions.md](Instructions.md) (setup and run) · [Testing.md](Testing.md) (test guide and coverage) · [Changelog.md](Changelog.md) (changes since the spec)
+
 ## Problem and solution
 
 Pawtograder lets instructors upload scanned paper exams. It reads each scan with OCR, suggests a roster student for it, and creates submissions for grading once an instructor confirms the matches. The existing Scan & Match screen is slow to use on hundreds of scans, and its actions are unclear enough that it is easy to assign an exam to the wrong student. Our prototype testing found the same problems: participants could not tell which elements were interactive, did not discover the bulk review, and lost track of which scans they had already reviewed.
@@ -69,6 +71,41 @@ The application core keeps the roster in `user_roles` joined with `profiles`, an
 | `FinalizeProgressDialog.tsx`                      | View       | Finalization progress and results (S8)                                                                                            |
 
 ### Data flow
+
+```mermaid
+flowchart TD
+    Instructor["Instructor (clicks, keyboard)"] --> View
+    View -->|"renders state"| Instructor
+
+    subgraph View["View (app/.../exam/ & components/exam/)"]
+        Page["scans/page.tsx (batch list, upload)"] --> MatchReview["MatchReview.tsx"]
+        MatchReview --> Components["ScanTable, ScanRow, RosterPicker, SpotCheckDialog, DuplicateStudentDialog, ScanPreview, ReviewSummary, FinalizeProgressDialog"]
+    end
+
+    subgraph Controller["Controller (hooks/)"]
+        ReviewHook["useScanReview.ts (state, ScanReviewActions)"]
+        ShortcutsHook["useScanReviewShortcuts.ts"]
+        ImagesHook["useScanImages.ts"]
+    end
+
+    subgraph Model["Model (lib/exam/)"]
+        Domain["scanReview.ts, scanDuplicates.ts, rosterSearch.ts, scanShortcuts.ts, nameAgreement.ts, scanBatchStatus.ts"]
+        DataAccess["scanReviewData.ts (guarded queries & updates)"]
+    end
+
+    subgraph Backend["Application Core (Supabase, unchanged)"]
+        DB["PostgreSQL tables + match-freeze triggers"]
+        Worker["exam-async-worker (OCR, matching, submissions)"]
+        DB --> Worker
+    end
+
+    View -->|"action calls"| Controller
+    Controller -->|"state & callbacks as props"| View
+    Controller -->|"domain rules & writes"| Model
+    Model -->|"derived state & reloaded rows"| Controller
+    DataAccess -->|"guarded SQL / RPCs"| DB
+    DB -->|"rows & errors"| DataAccess
+```
 
 Data moves in one direction, and no layer skips another:
 
@@ -134,25 +171,26 @@ The repository is a fork of the whole platform. These are the parts that matter 
 | `utils/supabase/`                                                 | Supabase clients and the generated database types                                                                                                                                                           |
 | `tests/unit/`, `tests/e2e/`                                       | Jest and Playwright tests (see Tests below)                                                                                                                                                                 |
 | `scripts/`                                                        | Database seeding, including the exam scenarios in `scripts/examTemplates.ts`                                                                                                                                |
-| `docs/exam-grader/`                                               | This README, the report (`FinalSpecs.md`) and the requirements changelog (`Changelog.md`)                                                                                                                   |
+| `docs/exam-grader/`                                               | This README, setup guide (`Instructions.md`), test guide (`Testing.md`), requirements changelog (`Changelog.md`), and the report (`FinalSpecs.md`)                                                          |
 
 ## Build and run
 
-You need Node.js v22 (we suggest [nvm](https://github.com/nvm-sh/nvm)).
+See [Instructions.md](Instructions.md) for the complete clean-clone setup guide (including local Supabase, Edge Functions, seeding, and known issues).
+
+In short, you need Node.js v22 (we suggest [nvm](https://github.com/nvm-sh/nvm)) and Docker for local Supabase:
 
 ```bash
 git clone https://github.com/mrobie8/pawtograder-platform.git
 cd pawtograder-platform
 npm install
-cp .env.local.staging .env.local   # then fill in your own values
+npx supabase start -x logflare,vector
+npm run seed
 npm run dev
 ```
 
-The app runs at `https://localhost:3000`. It uses a self-signed certificate, so click through the browser warning.
+In dev mode, the app runs at `http://localhost:3000` (after setting up `.env.local` and starting `npx supabase functions serve --env-file .env.local` as shown in [Instructions.md](Instructions.md)). Seeded users have the password `change-it`, and with `ENABLE_SIGNUPS=true` an email containing "instructor" gets the instructor role.
 
-Signups are disabled on staging, so the staging backend is enough only if you already have an account there. To work on Scan & Match with seeded data, run a local Supabase instead. [AGENTS.md](../../AGENTS.md) has the setup and seeding steps. Seeded users have the password `change-it`, and an email containing "instructor" gets the instructor role.
-
-To reach the screen, sign in as an instructor, open an assignment from the Assignments page, open its Exam (Scan & OCR) page, then open the "2. Scan & Match" step.
+To reach the screen, sign in as an instructor, open **Micro Test Class**, open **Midterm Exam 2** from Manage Assignments, open its Exam (Scan & OCR) page, then open the "2. Scan & Match" step.
 
 Other commands:
 
@@ -163,17 +201,19 @@ npm run lint        # ESLint and Prettier check
 
 ## Tests
 
-Unit tests (Jest) run without a database:
+See [Testing.md](Testing.md) for the full requirement-by-requirement coverage matrix and manual checks.
+
+Unit tests (Jest) run without a database (22 test files, 274 tests, 93.97% line coverage across our 21 Scan & Match source files):
 
 ```bash
-npm test                                                     # all unit tests
+npx jest "scan-match|exam-scan|exam-roster|roster-picker|scan-preview|use-scan-review|issue-1262|issue-1265|issue-1270"
 npx jest tests/unit/exam-scan-match-categories.test.ts       # one file
 ```
 
-End-to-end tests (Playwright) need a local Supabase running. See [AGENTS.md](../../AGENTS.md) for the environment variables they expect.
+End-to-end tests (Playwright) need a local Supabase and built app running (see [Instructions.md](Instructions.md)):
 
 ```bash
-npx playwright test tests/e2e/exam-scan-match-redesign.spec.ts
+BASE_URL=http://localhost:3001 npx playwright test --project=chromium tests/e2e/exam-scan-match-redesign.spec.ts tests/e2e/exam-scan-review-data-db.spec.ts
 ```
 
 Each test names the requirement it checks from the report, such as F7 or I9.
@@ -182,16 +222,19 @@ Each test names the requirement it checks from the report, such as F7 or I9.
 
 | File                                   | Covers                                                                                                                         |
 | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `scan-match-batches.test.tsx`          | Scan batch status labels, batch list rendering, empty state, missing template, and load error retry (F1)                       |
 | `exam-scan-match-categories.test.ts`   | Review categories, category counts, progress counter, which scans "Confirm all" includes (I1, I3, I7)                          |
 | `exam-scan-match-duplicates.test.ts`   | Duplicate detection and reassignment (F7 to F9)                                                                                |
 | `exam-roster-search.test.ts`           | Roster search by name or email                                                                                                 |
 | `exam-scan-shortcuts.test.ts`          | Keyboard shortcut mapping, including Enter unconfirming a Validated scan, and that keys are ignored while typing (F16, I5, I6) |
+| `use-scan-review-shortcuts.test.tsx`   | Document-level keyboard listener dispatch and input/button/dialog target guards (F16, I5, I6)                                  |
 | `exam-scan-review-data.test.ts`        | Data-access layer: loading, guarded writes, bulk confirm, finalize (D1, D2, C3)                                                |
 | `use-scan-review.test.tsx`             | Controller hook: selection, category filter, progress, Confirm all                                                             |
 | `scan-match-review-view.test.tsx`      | Scan table: category badges, progress counter, selection highlight, no confidence shown (I1, I2, I7, D4)                       |
 | `scan-preview.test.tsx`                | Name and student ID crops, the whole-page fallback, and Retry when an image fails to load (D5)                                 |
 | `roster-picker.test.tsx`               | Opening the roster picker, moving through it, and picking a student (F5, F6)                                                   |
 | `scan-match-spot-check.test.tsx`       | Spot-check dialog: opening, confirming or cancelling, while saving, on failure (F11, F12, I9, I10)                             |
+| `scan-match-duplicate-dialog.test.tsx` | Duplicate warning dialog on pick and Confirm, reassignment order, cancel, and error handling (F7 to F9, I6, I10)               |
 | `scan-match-flag-unflag.test.tsx`      | Flag and unflag, write conflicts, locked scans and finalizing batches (F10, C4, I4)                                            |
 | `scan-match-unconfirm.test.tsx`        | Unconfirm on Validated scans: back to Needs Attention, write conflicts, finalizing batches                                     |
 | `scan-match-summary-finalize.test.tsx` | Review summary, finalize progress dialog, and finalization results (F13 to F15, D6)                                            |
@@ -199,12 +242,10 @@ Each test names the requirement it checks from the report, such as F7 or I9.
 
 ### End-to-end tests (`tests/e2e/`)
 
-| File                               | Covers                                                                                                 |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `exam-scan-match-redesign.spec.ts` | Interface flows on the real screen (F1 to F16, I2 to I10, C4, D2, D5)                                  |
-| `exam-scan-review-data-db.spec.ts` | The data-access layer against the real database, with row-level security and triggers applied (D1, D2) |
-
-Seven tests in `exam-scan-match-redesign.spec.ts` are still `test.fixme` and show up as skipped: F1, F4, C2, C4, I4, I6 and I9. Some of these are already covered by the unit tests above.
+| File                               | Covers                                                                                                   |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `exam-scan-match-redesign.spec.ts` | 34 browser tests covering interface flows across F1 to F16, D2, D3, D5, I1 to I10, C2, and C4 (no fixme) |
+| `exam-scan-review-data-db.spec.ts` | 3 integration tests against the real database, with row-level security and triggers applied (D1, D2, D3) |
 
 We also reuse the platform's existing scan-review tests and fixtures, such as `tests/e2e/examScanFixture.ts` and `tests/e2e/exam-scan-review-ui.spec.ts`.
 

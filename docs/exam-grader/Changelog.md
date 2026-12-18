@@ -22,8 +22,9 @@ The baseline is the Requirements Specification in [FinalSpecs.md](FinalSpecs.md)
 | C4, I4                | An errored batch is read-only too, not only Finalizing and Completed batches             | 2026-12-11 |
 | I7                    | Reviewed means Validated, Flagged or Created, counted over the whole batch               | 2026-12-10 |
 | F11, F12, D2          | Bulk confirmation skips scans that changed after the spot-check opened                   | 2026-12-10 |
-| F13 to F15, S7, S8    | Finalization opens from "Create N submission(s)" and shows a live count                  | 2026-12-10 |
-| Testability           | Seven end-to-end tests are still pending; unit tests cover part of what they would check | 2026-12-14 |
+| F1, S3                | Processed batches render inline; "Process (OCR + match)" starts OCR instead of toggling  | 2026-12-10 |
+| F13 to F15, S7, S8    | Unfiltered review summary with counts, non-dismissible live progress, and error recovery | 2026-12-10 |
+| Testability           | Completed all 7 pending E2E tests (F1, F4, C2, C4, I4, I6, I9) and expanded unit suites  | 2026-12-17 |
 | F13, S7               | The review summary warns that leftover exams are locked out once the batch is finalized  | 2026-12-16 |
 
 ## D4, F2: Confidence is no longer displayed — 2026-12-10
@@ -36,13 +37,13 @@ The baseline is the Requirements Specification in [FinalSpecs.md](FinalSpecs.md)
 
 **Reason:** The client told us the value is not a percentage. The OCR worker writes only five values, and each one is a reason code:
 
-| Value                                         | Meaning                       |
-| --------------------------------------------- | ----------------------------- |
-| The SIS ID and the name both read, and agree. | 2026-12-10                    |
-| 0.9                                           | Only the SIS ID read.         |
-| 0.6                                           | Only the name read.           |
-| 0.5                                           | Both read, and they disagree. |
-| Nothing read.                                 | 2026-12-16                    |
+| Value | Meaning                                       |
+| ----- | --------------------------------------------- |
+| 1     | The SIS ID and the name both read, and agree. |
+| 0.9   | Only the SIS ID read.                         |
+| 0.6   | Only the name read.                           |
+| 0.5   | Both read, and they disagree.                 |
+| 0     | Nothing read.                                 |
 
 Shown as a percentage, 0.5 looks like a middling match, but it is the riskiest row on the page: two students' identities are in play and the worker picked one by trusting the SIS ID. The client called the percentage "arguably our bug for making it look like a score" and suggested not rendering it. We agreed. The review category already tells the instructor what to do with a scan, and a number that looks like a score invites the wrong conclusion. We recorded the decision as Jira ticket SCRUM-5.
 
@@ -192,25 +193,35 @@ The shortcuts are paused while the instructor types in a field, while a dialog o
 
 **Reason:** The instructor approved the list shown in the dialog, not whatever the rows hold a moment later. Confirming a scan that changed after the dialog opened would confirm something nobody checked. The same guarded-write rule applies to every other write on this screen.
 
-## F13 to F15: Finalization opens from "Create N submission(s)" and shows a live count — 2026-12-10
+## F1, S3: Processed batches render inline; "Process (OCR + match)" runs OCR — 2026-12-10
+
+**Change:** Revised the state S3 description for how scan batches open on the Scan & Match page.
+
+**Original:** S3 described clicking "Process (OCR + match)" under a batch as expanding that batch's list of scans and collapsing whichever batch was currently open.
+
+**Revised:** "Process (OCR + match)" appears only on `uploaded` batches and queues OCR and automatic student matching through `enqueue_exam_process_batch`. Once a batch is in `review`, `finalizing`, `completed`, or `error`, its `MatchReview` table renders directly under that batch card without collapsing other batches on the page.
+
+**Reason:** In Pawtograder's real backend, "Process (OCR + match)" triggers an async worker job rather than toggling UI visibility. Keeping the button's real meaning and rendering processed batches inline matches the platform's existing `scans/page.tsx` layout and avoids hiding an active review or errored batch while another upload is running.
+
+## F13 to F15: Review summary counts, unfiltered list, and live finalization progress — 2026-12-10
 
 **Change:** Revised requirements F13, F14 and F15 (summary, finalization and results), and states S7 and S8.
 
-**Original:** S7 had a "Finalize N submission(s)" button. S8 was a progress dialog, and F15 required a "Submissions created" status on success and an error with a way back to the summary on failure.
+**Original:** S7 opened from the review table, listed each scan's student or flag, and had a "Finalize N submission(s)" button. S8 was a progress dialog, and F15 required a "Submissions created" status on success and an error with a way back to the summary on failure.
 
-**Revised:** The button on the review table reads "Create N submission(s)" and opens the review summary (S7), which lists every scan with its student or its flag. Finalizing from there opens the progress dialog (S8). The dialog reads "Creating submissions: X of Y" as the backend works, and it cannot be dismissed while submissions are being created. On success the instructor returns to Scan & Match with the batch tagged "Submissions created." On failure the instructor returns to the review summary with an error, as F15 specified.
+**Revised:** The button on the review table reads "Create N submission(s)" and opens the review summary (S7) in place of the table. S7 always shows every scan in the batch even if a category filter was active in S3, puts four summary count badges at the top ("To be created", "Flagged", "Not yet reviewed", and "Already created"), and labels each row by submission outcome instead of confidence. On an errored batch, S7 still lets staff finalize already-confirmed rows without retrying OCR first, with a short note that match edits remain locked. "Back to review" and Esc return to S3 without calling `enqueue_exam_finalize`, unless finalization is in flight or another dialog is open. Clicking "Finalize N submission(s)" opens the progress dialog (S8), which displays a live "Creating submissions: X of Y" count as rows finish and blocks Escape and outside clicks until the batch settles. Once the batch reaches `completed`, S8 closes automatically, returns to Scan & Match with a "Submissions created" toast, and the batch shows the "Submissions created" badge. On either an immediate RPC error or a background transition to `error` (waiting past any stale `error` status when retrying from an errored batch), S8 closes back to S7 with an error alert and no success text.
 
-**Reason:** "Create submissions" is the platform's existing name for this step, and the client used it to describe the current workflow. A live count tells the instructor that a long job on a large batch is progressing rather than stuck. Blocking dismissal prevents edits while the batch is frozen for finalization (see "An errored batch is read-only too").
+**Reason:** "Create submissions" matches the platform's existing wording for this step. Showing the full batch inside S7 even when a filter is on keeps instructors from accidentally finalizing without seeing hidden exams, and the four count badges summarize what will and will not become a submission at a glance. A live `X of Y` count reassures staff that large batches are moving rather than stuck, and locking dismissal prevents edits while the batch is frozen for finalization (see "An errored batch is read-only too").
 
-## Testability: seven end-to-end tests still pending — 2026-12-14
+## Testability: E2E coverage completed and paired with unit tests — 2026-12-17
 
-**Change:** Revised the Testability lines of F1, F4, C2, C4, I4, I6 and I9.
+**Change:** Revised the Testability entries across Part 4 to pair Playwright end-to-end tests with fast Jest unit and component tests, and completed the seven end-to-end tests (`F1`, `F4`, `C2`, `C4`, `I4`, `I6`, and `I9`) that had previously been `test.fixme` placeholders.
 
-**Original:** Each of these requirements named an end-to-end test as its testability method.
+**Original:** Most requirements in Part 4 named only an end-to-end test (or a manual test for `I2`), and seven requirements (`F1`, `F4`, `C2`, `C4`, `I4`, `I6`, and `I9`) were left as `test.fixme` stubs in `tests/e2e/exam-scan-match-redesign.spec.ts` as of `2026-12-14`.
 
-**Revised:** The end-to-end tests for these seven requirements are still marked `test.fixme` in `tests/e2e/exam-scan-match-redesign.spec.ts` and show as skipped. Part of what they would check is covered by unit tests instead. For example, `scan-match-access.test.tsx` checks that only course staff can reach the route (C2), and `scan-match-flag-unflag.test.tsx` and `use-scan-review.test.tsx` check that actions are disabled on Created scans and frozen batches (C4, I4) and that repeat submissions are ignored (I9). The project README lists which test files cover which requirements.
+**Revised:** All seven pending E2E tests are now implemented in `tests/e2e/exam-scan-match-redesign.spec.ts` (34 active tests total, zero `test.fixme` placeholders), alongside 3 real-database tests in `tests/e2e/exam-scan-review-data-db.spec.ts` and 22 Jest unit and component test files (274 tests, 93.97% line coverage across our 21 Scan & Match source files), including new unit suites for `F1` (`scan-match-batches.test.tsx`), the duplicate dialog (`scan-match-duplicate-dialog.test.tsx`), and the document shortcut listener (`use-scan-review-shortcuts.test.tsx`). Because `D4` was withdrawn, its tests check that confidence never renders. `C1` stays a production build check (`npm run build`), `C5` stays a repository review on GitHub, and `I1`/`I2` keep a short manual visual check alongside their automated tests. Full mapping and commands live in [Testing.md](Testing.md) and [Instructions.md](Instructions.md).
 
-**Reason:** The end-to-end tests need a local Supabase with seeded scan batches, and unit tests could cover the same rules sooner and run without a database. The pending tests remain listed so the gap stays visible.
+**Reason:** Playwright E2E tests need Docker and a local Supabase stack, so pairing them with mocked Jest tests lets anyone verify the core rules and UI components in a few seconds without starting containers. Finishing those seven tests means every requirement we can automate now has an E2E test, not just mocked unit coverage.
 
 ## F13: The review summary warns about leftover exams — 2026-12-16
 
@@ -224,4 +235,4 @@ The shortcuts are paused while the instructor types in a field, while a dialog o
 
 ## Requirements unchanged
 
-These requirements were implemented as written in the Requirements Specification, and no entry above changes them: F3, F6, D1, D6, I2, I8, I10, C1, C3 and C5. I8 and I10 are mentioned in the roster search and errored batch entries only to note that they hold.
+These requirements were implemented as written in the Requirements Specification, and no entry above changes them: F3, F6, D1, D6, I2, I8, I10, C1, C2, C3 and C5. I8 and I10 are mentioned in the roster search and errored batch entries only to note that they hold.

@@ -1,5 +1,7 @@
 # Pawtograder Course Operations Platform
 
+> **Scan & Match redesign (final project deliverables):** This repository is our team's fork of Pawtograder (default branch: `staging`). All project documentation lives in [`docs/exam-grader/`](./docs/exam-grader/): [README.md](./docs/exam-grader/README.md) (architecture and repo map) · [Instructions.md](./docs/exam-grader/Instructions.md) (setup and run) · [Testing.md](./docs/exam-grader/Testing.md) (test guide and coverage) · [Changelog.md](./docs/exam-grader/Changelog.md) (requirements changelog) · [FinalSpecs.md](./docs/exam-grader/FinalSpecs.md) (requirements spec baseline).
+
 [![Covered by Argos Visual Testing](https://argos-ci.com/badge.svg)](https://app.argos-ci.com/pawtograder/platform/reference?utm_source=pawtograder&utm_campaign=oss)
 
 Pawtograder is a course operations platform for instructors and students. It provides "autograder" functionality (automated grading of programming assignments, combining instructor support and handgrading inspired by Autolab and Autograder.io with GitHub integration inspired by GitHub Classroom) and other interactive features like Q&A, office hours queue, and more.
