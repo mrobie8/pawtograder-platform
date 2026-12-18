@@ -88,7 +88,7 @@ test("an unmatched exam says what to do, and the picker finds one student among 
   const picker = screen.getByLabelText("Student for exam #1");
   await waitFor(() => expect(picker).not.toBeDisabled());
   const search = await openPicker(picker);
-  expect(search).toHaveFocus();
+  await waitFor(() => expect(search).toHaveFocus());
   fireEvent.change(search, { target: { value: "cla" } });
   const options = await screen.findAllByRole("option");
   expect(options.map((o) => o.textContent)).toEqual(["Clark Johnson"]);
