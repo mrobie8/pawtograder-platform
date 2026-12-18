@@ -3,7 +3,14 @@
  * a key press and the screen's state to an action name; `useScanReviewShortcuts` runs the action.
  */
 
-export type ScanShortcutAction = "selectNext" | "selectPrev" | "confirm" | "toggleFlag" | "openRoster" | "closeSummary";
+export type ScanShortcutAction =
+  | "selectNext"
+  | "selectPrev"
+  | "confirm"
+  | "unconfirm"
+  | "toggleFlag"
+  | "openRoster"
+  | "closeSummary";
 
 /** What the map needs to know about the screen when a key is pressed. */
 export type ScanShortcutState = {
@@ -70,6 +77,8 @@ export function resolveScanShortcut(e: ScanShortcutKey, state: ScanShortcutState
   if (!row || row.category === "created" || state.editsBlocked || state.rowBusy) return null;
   switch (e.key) {
     case "Enter":
+      // Enter acts like the row's Confirm button, which reads Unconfirm on a Validated row.
+      if (row.category === "validated") return "unconfirm";
       return row.hasStudent && state.canPickStudent ? "confirm" : null;
     case "f":
     case "F":

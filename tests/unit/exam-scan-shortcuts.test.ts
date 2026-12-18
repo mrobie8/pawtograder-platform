@@ -62,6 +62,14 @@ describe("scan review shortcuts (F16, I5, I6)", () => {
     ).toBeNull();
     expect(resolveScanShortcut(key("r"), state({ canPickStudent: false }))).toBeNull();
   });
+  it("Enter unconfirms a Validated row, which needs no roster", () => {
+    const validated = { category: "validated", hasStudent: true };
+    expect(resolveScanShortcut(key("Enter"), state({ selected: validated }))).toBe("unconfirm");
+    expect(resolveScanShortcut(key("Enter"), state({ selected: validated, canPickStudent: false }))).toBe("unconfirm");
+    expect(resolveScanShortcut(key("Enter"), state({ selected: validated, editsBlocked: true }))).toBeNull();
+    expect(resolveScanShortcut(key("Enter"), state({ selected: validated, rowBusy: true }))).toBeNull();
+    expect(resolveScanShortcut(key("Enter", { repeat: true }), state({ selected: validated }))).toBeNull();
+  });
   it("ignores a held key", () => {
     expect(resolveScanShortcut(key("Enter", { repeat: true }), state())).toBeNull();
   });

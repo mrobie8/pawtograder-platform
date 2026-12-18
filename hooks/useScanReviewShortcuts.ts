@@ -11,7 +11,7 @@ function pickerButton(id: number): HTMLElement | null {
 
 /**
  * One document-level keydown listener for the review table (SCRUM-20). Up/Down move the selection,
- * Enter confirms, F flags or unflags, R opens the roster picker, Esc leaves the summary.
+ * Enter confirms (or unconfirms a Validated row), F flags or unflags, R opens the roster picker, Esc leaves the summary.
  * It ignores keys pressed in an input and defers to open dialogs; see `resolveScanShortcut`.
  */
 export function useScanReviewShortcuts({
@@ -50,6 +50,9 @@ export function useScanReviewShortcuts({
           break;
         case "confirm":
           if (selectedId !== null) void actions.confirm(selectedId);
+          break;
+        case "unconfirm":
+          if (selectedId !== null) void actions.unconfirm(selectedId);
           break;
         case "toggleFlag":
           if (selectedId !== null) void (selectedFlagged ? actions.unflag(selectedId) : actions.flag(selectedId));

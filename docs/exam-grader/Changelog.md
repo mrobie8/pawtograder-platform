@@ -120,7 +120,7 @@ Shown as a percentage, 0.5 looks like a middling match, but it is the riskiest r
 
 **Original requirement:** F4 described confirming a match. No requirement described taking a confirmation back.
 
-**Change:** A Validated scan shows Unconfirm in place of Confirm. Unconfirming keeps the student as a suggestion, moves the scan to Needs Attention, and lowers the progress counter by one. The scan leaves the set of scans finalization would turn into submissions until someone confirms it again. Unconfirming also clears the stored confidence, so the scan goes to Needs Attention and not to Confident. As a result, "Confirm all" will not offer it again.
+**Change:** A Validated scan shows Unconfirm in place of Confirm, and Enter on a selected Validated scan unconfirms it, as it confirms other scans. Unconfirming keeps the student as a suggestion, moves the scan to Needs Attention, and lowers the progress counter by one. The scan leaves the set of scans finalization would turn into submissions until someone confirms it again. Unconfirming also clears the stored confidence, so the scan goes to Needs Attention and not to Confident. As a result, "Confirm all" will not offer it again.
 
 **Reasoning:** Before this change, the only ways to undo a confirmation were to pick a different student or to flag the scan, and neither says "I'm not sure about this one yet." An instructor who has second thoughts about a confirmed scan should look at it again. Sending it to Needs Attention makes it show up as work to do. Sending it back to Confident would let a bulk confirmation re-confirm it without anyone looking. Clearing the confidence follows the same rule the platform already applies when staff change a suggested student: the stored code described the earlier decision, not this one. The write applies only if the scan is still confirmed, has no submission, is not finalized, and still has the student the instructor saw.
 
@@ -152,13 +152,13 @@ Shown as a percentage, 0.5 looks like a middling match, but it is the riskiest r
 
 **Change:** One listener on the whole page handles every shortcut, so the scan list does not need focus:
 
-| Key       | Action                                 |
-| --------- | -------------------------------------- |
-| Up / Down | Select the previous or next shown scan |
-| Enter     | Confirm the selected scan's student    |
-| F         | Flag or unflag the selected scan       |
-| R         | Open the student picker                |
-| Esc       | Leave the review summary               |
+| Key       | Action                                                                  |
+| --------- | ----------------------------------------------------------------------- |
+| Up / Down | Select the previous or next shown scan                                  |
+| Enter     | Confirm the selected scan's student, or unconfirm it if it is Validated |
+| F         | Flag or unflag the selected scan                                        |
+| R         | Open the student picker                                                 |
+| Esc       | Leave the review summary                                                |
 
 The shortcuts are paused while the instructor types in a field, while a dialog or the "Confirm anyway" prompt is open, and with Ctrl, Cmd or Alt held. Row actions also ignore held-down repeating keys, rows that are Created or busy, and batches whose edits are frozen. Enter on a focused button activates the button and does not also confirm the row.
 
