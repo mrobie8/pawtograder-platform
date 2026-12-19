@@ -36,7 +36,14 @@ Start Supabase from a fresh database. Using `npx supabase` picks up the pinned C
 npx supabase start -x logflare,vector
 ```
 
-The first startup pulls the Docker images and runs all database migrations, so it takes a few minutes.
+**Note:** If using macOS, macOS may initially block the Supabase program that npm downloads, so this command will get shut down as soon as it starts. Run the command below before retrying the `npx supabase start -x logflare,vector` command:
+
+```bash
+xattr -dr com.apple.quarantine node_modules/@supabase
+codesign --force --sign - node_modules/@supabase/cli-darwin-arm64/bin/supabase
+```
+
+After starting up Supabase, the first startup pulls the Docker images and runs all database migrations, so it takes a few minutes.
 
 Once it finishes, run the audit partition helper so database writes work for today's date:
 
